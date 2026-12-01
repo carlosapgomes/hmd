@@ -299,3 +299,50 @@ def test_summary_context_matches_doctor_context() -> None:
     assert summary_context["summary_lines"] == [
         "Resumo clínico: paciente MARIA DA SILVA com claudicação desde 05/03/1972."
     ]
+
+
+@pytest.mark.django_db
+def test_summary_context_matches_doctor_context_for_ordered_tracked_exams() -> None:
+    """R3 (show-exams-date): painel e médico produzem a mesma seção Exames ordenada."""
+    creator = _make_user("criador-paridade-exames")
+    structured = dict(_STRUCTURED_DATA)
+    structured["exames_realizados"] = [
+        {
+            "exam_name": "Creatinina",
+            "result_value": "1,4 mg/dL",
+            "exam_datetime_iso": "2026-11-10",
+            "status": "confirmado",
+        },
+        {
+            "exam_name": "Ecocardiograma",
+            "result_value": "Laudo de <PESSOA_1>",
+            "exam_datetime_iso": None,
+            "status": "incerto",
+        },
+        {
+            "exam_name": "Plaquetas",
+            "result_value": "95.000/mm³",
+            "exam_datetime_iso": "2026-11-28T08:30:00",
+            "status": "confirmado",
+        },
+        {
+            "exam_name": "INR",
+            "result_value": "Sem exame",
+            "exam_datetime_iso": "2026-11-29",
+            "status": "confirmado",
+        },
+    ]
+    case = _make_case_with_artifacts(creator, structured_data=structured)
+
+    summary_context = build_case_summary_context(case)
+    doctor_context = build_case_detail_context(case)
+
+    assert summary_context["sections"] == doctor_context["sections"]
+    summary_sections = summary_context["sections"]
+    assert isinstance(summary_sections, list)
+    exames_section = next(section for section in summary_sections if section["key"] == "exames")
+    assert exames_section["lines"] == [
+        "Plaquetas: 95.000/mm³ (data: 28/11/2026 08:30)",
+        "Creatinina: 1,4 mg/dL (data: 10/11/2026)",
+        "Ecocardiograma: Laudo de MARIA DA SILVA (sem data no laudo) (incerto)",
+    ]

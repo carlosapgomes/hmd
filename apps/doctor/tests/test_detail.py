@@ -1539,3 +1539,57 @@ def test_prior_case_badge_uses_disambiguated_reference(
 
     assert f"Caso 33345 · {str(prior.case_id)[:8]}" in body
     assert str(prior.case_id) not in body
+
+
+@pytest.mark.django_db
+def test_detail_context_displays_tracked_exams_ordered_with_dates(
+    nir_user: User,
+) -> None:
+    """R3 (show-exams-date): seção Exames exibe exames ordenados com datas e re-identificados."""
+    case = _create_case_with_declared(nir_user, (ANGIO_TYPE,))
+    structured = _structured_artifact()
+    structured["exames_realizados"] = [
+        {
+            "exam_name": "Creatinina",
+            "result_value": "1,4 mg/dL",
+            "exam_datetime_iso": "2026-11-10",
+            "status": "confirmado",
+            "evidence_spans": [],
+        },
+        {
+            "exam_name": "Ecocardiograma",
+            "result_value": "Laudo assinado por <PESSOA_1>",
+            "exam_datetime_iso": None,
+            "status": "confirmado",
+            "evidence_spans": [],
+        },
+        {
+            "exam_name": "Plaquetas",
+            "result_value": "95.000/mm³",
+            "exam_datetime_iso": "2026-11-28T08:30:00",
+            "status": "confirmado",
+            "evidence_spans": [],
+        },
+        {
+            "exam_name": "INR",
+            "result_value": "Sem exame",
+            "exam_datetime_iso": "2026-11-29",
+            "status": "confirmado",
+            "evidence_spans": [],
+        },
+    ]
+    Case.objects.filter(pk=case.pk).update(
+        structured_data=structured,
+        pseudonym_map=_PSEUDONYMS,
+    )
+    case.refresh_from_db()
+
+    context = build_case_detail_context(case)
+    sections = cast(list[dict[str, object]], context["sections"])
+    exames_section = next(section for section in sections if section["key"] == "exames")
+
+    assert exames_section["lines"] == [
+        "Plaquetas: 95.000/mm³ (data: 28/11/2026 08:30)",
+        "Creatinina: 1,4 mg/dL (data: 10/11/2026)",
+        "Ecocardiograma: Laudo assinado por MARIA DA SILVA (sem data no laudo)",
+    ]

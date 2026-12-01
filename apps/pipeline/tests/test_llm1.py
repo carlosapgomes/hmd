@@ -36,7 +36,11 @@ from apps.cases.models import (
 )
 from apps.cases.procedures import record_detected_procedures
 from apps.pipeline.llm import LlmPipelineError
-from apps.pipeline.llm1_service import Llm1ExtractionResult, run_llm1_extraction
+from apps.pipeline.llm1_service import (
+    Llm1ExtractionResult,
+    _count_payload,
+    run_llm1_extraction,
+)
 
 FAKE_MODEL = "modelo-llm1-teste"
 SYSTEM_ROLE = "system"
@@ -100,6 +104,7 @@ def _artifact(procedure_types: list[str], *, english_context: bool = False) -> d
         "contexto_clinico": contexto,
         "linha_do_tempo": [],
         "exames": None,
+        "exames_realizados": [],
         "medicacoes": [],
         "comorbidades": [],
         "contraindicacoes": [],
@@ -492,3 +497,22 @@ def test_bypass_wrong_state_raises(owner_user: User) -> None:
     case.refresh_from_db()
     assert case.status == CaseStatus.ANONYMIZING
     assert case.events.count() == events_before
+
+
+@pytest.mark.django_db
+def test_count_payload_includes_exames_realizados() -> None:
+    """Slice 001 (R3): _count_payload registra contagem de exames_realizados."""
+    artifact: dict[str, Any] = {
+        "pedido": {"procedimentos_solicitados": ["art_perif"]},
+        "linha_do_tempo": [],
+        "exames_realizados": [
+            {"exam_name": "Creatinina", "result_value": "1,4"},
+            {"exam_name": "Ureia", "result_value": "40"},
+        ],
+        "medicacoes": [],
+        "comorbidades": [],
+        "contraindicacoes": [],
+        "trechos_nao_classificados": [],
+    }
+    counts = _count_payload(artifact)
+    assert counts["exames_realizados"] == 2

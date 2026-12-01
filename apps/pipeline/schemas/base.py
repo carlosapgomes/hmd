@@ -184,6 +184,14 @@ class Llm1Exames(StrictModel):
     systolic_blood_pressure: Llm1LabResult | None = None
 
 
+class Llm1TrackedExam(Llm1ClinicalClaim):
+    """Exame efetivamente realizado com resultado, data opcional e proveniência."""
+
+    exam_name: ShortNonBlankText
+    result_value: LongNonBlankText
+    exam_datetime_iso: str | None = Field(default=None, max_length=32)
+
+
 class Llm1Pedido(StrictModel):
     """Pedido: procedimentos como tokens/labels (R2/R4).
 
@@ -214,6 +222,7 @@ class Llm1CaseBase(StrictModel):
     contexto_clinico: str | None = Field(default=None, max_length=MAX_CONTEXT_TEXT_LENGTH)
     linha_do_tempo: list[Llm1TimelineEntry] = Field(default_factory=list)
     exames: Llm1Exames | None = None
+    exames_realizados: list[Llm1TrackedExam] = Field(default_factory=list)
     medicacoes: list[Llm1Medication] = Field(default_factory=list)
     comorbidades: list[Llm1Comorbidity] = Field(default_factory=list)
     contraindicacoes: list[Llm1Contraindication] = Field(default_factory=list)

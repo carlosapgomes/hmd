@@ -26,7 +26,7 @@ import pytest
 from pydantic import Field, ValidationError
 
 from apps.cases.procedure_catalog import PROCEDURE_PROFILES
-from apps.pipeline.schemas import build_llm1_schema
+from apps.pipeline.schemas import Llm1TrackedExam, build_llm1_schema
 from apps.pipeline.schemas.adapters import normalize_schema_for_response_format
 from apps.pipeline.schemas.base import (
     Llm1AspectClaim,
@@ -457,3 +457,80 @@ class TestRoundTrip:
         }
         with pytest.raises(ValidationError, match="evidence"):
             model.model_validate(payload)
+
+
+class TestLlm1TrackedExam:
+    """Slice 001 (R2): exames_realizados aditivo com Llm1TrackedExam."""
+
+    def test_serial_exams_and_other_exams_with_dates_preserve_policy_exames(self) -> None:
+        payload: dict[str, Any] = {
+            **_case_base_payload(),
+            "exames_realizados": [
+                {
+                    "exam_name": "Creatinina",
+                    "result_value": "1,4 mg/dL",
+                    "exam_datetime_iso": "2026-11-10",
+                    "status": "confirmado",
+                    "evidence_spans": [_span("exames_realizados[0]", "Cr 1,4 em 10/11/2026")],
+                },
+                {
+                    "exam_name": "Creatinina",
+                    "result_value": "2,1 mg/dL",
+                    "exam_datetime_iso": "2026-11-28T08:30:00",
+                    "status": "confirmado",
+                    "evidence_spans": [_span("exames_realizados[1]", "Cr 2,1 em 28/11/2026 08:30")],
+                },
+                {
+                    "exam_name": "Ecocardiograma",
+                    "result_value": "FE 55%",
+                    "exam_datetime_iso": "2026-11-20",
+                    "status": "confirmado",
+                    "evidence_spans": [_span("exames_realizados[2]", "Eco FE 55%")],
+                },
+            ],
+        }
+
+        parsed = Llm1CaseBase.model_validate(payload)
+        assert len(parsed.exames_realizados) == 3
+        assert isinstance(parsed.exames_realizados[0], Llm1TrackedExam)
+        assert parsed.exames_realizados[1].exam_datetime_iso == "2026-11-28T08:30:00"
+        assert parsed.exames is not None
+        assert parsed.exames.platelets is not None
+        assert parsed.exames.platelets.value == 180000
+
+    def test_exam_without_date_accepts_none(self) -> None:
+        exam = Llm1TrackedExam.model_validate(
+            {
+                "exam_name": "Doppler venoso",
+                "result_value": "Sem sinais de TVP",
+                "exam_datetime_iso": None,
+                "status": "confirmado",
+                "evidence_spans": [_span("exames_realizados[0]", "Doppler sem TVP")],
+            }
+        )
+        assert exam.exam_datetime_iso is None
+
+    def test_informed_exam_without_evidence_spans_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="evidence_spans"):
+            Llm1TrackedExam.model_validate(
+                {
+                    "exam_name": "Creatinina",
+                    "result_value": "1,5 mg/dL",
+                    "exam_datetime_iso": "2026-11-28",
+                    "status": "confirmado",
+                    "evidence_spans": [],
+                }
+            )
+
+    def test_legacy_payload_without_exames_realizados_defaults_to_empty_list(self) -> None:
+        payload = _case_base_payload()
+        assert "exames_realizados" not in payload
+        parsed = Llm1CaseBase.model_validate(payload)
+        assert parsed.exames_realizados == []
+
+    def test_normalize_schema_includes_exames_realizados_in_strict_mode(self) -> None:
+        model = build_llm1_schema(["angio_fav"])
+        normalized = normalize_schema_for_response_format(model)
+        _assert_absent(normalized, "oneOf")
+        _assert_object_nodes_strict(normalized)
+        assert "exames_realizados" in normalized["properties"]

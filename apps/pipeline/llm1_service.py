@@ -301,6 +301,7 @@ def _count_payload(artifact: dict[str, Any]) -> dict[str, int]:
             counts["procedimentos_solicitados"] = len(procedures)
     for key in (
         "linha_do_tempo",
+        "exames_realizados",
         "medicacoes",
         "comorbidades",
         "contraindicacoes",

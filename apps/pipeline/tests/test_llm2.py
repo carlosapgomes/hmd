@@ -36,7 +36,11 @@ from apps.cases.events import CaseEventType
 from apps.cases.models import ActorType, Case, CaseProcedure, CaseStatus, DoctorDisposition
 from apps.pipeline import prior_case as prior_case_module
 from apps.pipeline.llm import LlmPipelineError
-from apps.pipeline.llm2_service import Llm2SummarizationResult, run_llm2_summarization
+from apps.pipeline.llm2_service import (
+    Llm2SummarizationResult,
+    _build_structured_view,
+    run_llm2_summarization,
+)
 
 FAKE_MODEL = "modelo-llm2-teste"
 SYSTEM_ROLE = "system"
@@ -519,3 +523,76 @@ def test_payload_rejects_real_values_from_prior_case_map(
     current.refresh_from_db()
     assert current.summary_text == ""
     assert current.suggested_action == {}
+
+
+@pytest.mark.django_db
+def test_build_structured_view_sorts_and_filters_exames_realizados_without_mutation() -> None:
+    """Slice 001 (R4): visão do LLM2 ordena mais recentes primeiro, descarta ausência e não muta."""
+    structured_data: dict[str, Any] = {
+        **_STRUCTURED_DATA,
+        "exames_realizados": [
+            {
+                "exam_name": "Creatinina",
+                "result_value": "1,4 mg/dL",
+                "exam_datetime_iso": "2026-11-10",
+                "status": "confirmado",
+                "evidence_spans": [],
+            },
+            {
+                "exam_name": "Doppler",
+                "result_value": "Não realizado",
+                "exam_datetime_iso": "2026-11-29",
+                "status": "confirmado",
+                "evidence_spans": [],
+            },
+            {
+                "exam_name": "Ecocardiograma",
+                "result_value": "FE 55%",
+                "exam_datetime_iso": None,
+                "status": "confirmado",
+                "evidence_spans": [],
+            },
+            {
+                "exam_name": "Creatinina",
+                "result_value": "2,1 mg/dL",
+                "exam_datetime_iso": "2026-11-28",
+                "status": "confirmado",
+                "evidence_spans": [],
+            },
+            {
+                "exam_name": "Hemoglobina",
+                "result_value": "11,0 g/dL",
+                "exam_datetime_iso": "2026-11-28",
+                "status": "confirmado",
+                "evidence_spans": [],
+            },
+            {
+                "exam_name": "Ureia",
+                "result_value": "48 mg/dL",
+                "exam_datetime_iso": "invalida",
+                "status": "confirmado",
+                "evidence_spans": [],
+            },
+        ],
+    }
+
+    view = _build_structured_view(structured_data, ["art_perif", "filtro_cava"])
+
+    assert [item["exam_name"] for item in view["exames_realizados"]] == [
+        "Creatinina",
+        "Hemoglobina",
+        "Creatinina",
+        "Ecocardiograma",
+        "Ureia",
+    ]
+    assert [item["exam_datetime_iso"] for item in view["exames_realizados"]] == [
+        "2026-11-28",
+        "2026-11-28",
+        "2026-11-10",
+        None,
+        "invalida",
+    ]
+    # structured_data persistido permanece intacto na ordem original e com o item descartado.
+    assert len(structured_data["exames_realizados"]) == 6
+    assert structured_data["exames_realizados"][0]["exam_datetime_iso"] == "2026-11-10"
+    assert structured_data["exames_realizados"][1]["result_value"] == "Não realizado"

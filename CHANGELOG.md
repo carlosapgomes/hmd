@@ -4,6 +4,55 @@ Formato: versões com resumo por change (Keep a Changelog adaptado ao workflow
 OpenSpec — cada change tem proposal/design/slices/specs arquivados em
 `openspec/changes/archive/`).
 
+## [0.1.32] — 2026-12-01
+
+**Exames realizados com datas, do mais recente para o mais antigo
+(LLM1/LLM2 + Estrutura extraída)** — 1 change (`show-exams-date`),
+3 slices TDD com revisão independente por slice (aprovação na 1ª
+rodada nos 3, 0 ciclos de correção). Suíte 2870 → **2928** (+58
+testes). **COM migration (`llm.0002`, só dados, aditiva):** ativa a nova
+versão dos prompts `llm1`/`llm2` em bancos já populados — desativa a
+versão ativa cujo conteúdo difere do seed e cria `max(version)+1`
+ativa, preservando histórico e a constraint de 1 ativo por nome; no-op
+em banco vazio (o `seed_prompts` cria a v1 já atualizada). O passo
+`migrate` do deploy é **obrigatório**. **Sem seeds novos** (passo 5 do
+runbook roda idempotente como segurança; catálogo segue em 14 tipos).
+Specs promovidas: `llm-pipeline` (+3) e `doctor-decision` (+1).
+
+- **LLM1**: schema aditivo `Llm1TrackedExam` + `exames_realizados`
+  (`exam_name`, `result_value`, `exam_datetime_iso`, `status`,
+  `evidence_spans`) em `Llm1CaseBase` — os 7 campos numéricos de
+  `exames` seguem intactos para a policy determinística. O prompt passa
+  a exigir todos os exames efetivamente realizados com data ISO sempre
+  que houver data no laudo, proibindo entradas de ausência.
+- **LLM2**: `_build_structured_view` entrega `exames_realizados` já
+  filtrado (ausência: «sem exame», «não realizado», «não consta»,
+  «ausente», «sem laudo», «sem resultado») e ordenado mais recentes
+  primeiro; o prompt passa a listar os exames com data (`DD/MM/AAAA` ou
+  `DD/MM/AAAA HH:MM`) no `summary_text`, indicando quando o laudo não
+  tem data e sem inventar datas.
+- **Estrutura extraída (detalhe médico + painel de auditoria)**: a
+  seção «Exames» exibe `exames_realizados` ordenado com `(data:
+  DD/MM/AAAA)` ou `(sem data no laudo)`; fallback retrocompatível para
+  `exames` em casos históricos — paridade por construção
+  (`build_structure_sections` compartilhado). Módulo puro novo
+  `apps/cases/exam_ordering.py` (filtro de ausência, formatação ISO →
+  pt-BR tolerante a falhas, ordenação decrescente estável com exames
+  sem data ao final).
+- Premissa operacional: anonimização determinística
+  (`ANONYMIZATION_USE_NER=false`, sem reativação do NER planejada) — só
+  a data de nascimento é tokenizada (`<DATA_1>`), logo as datas
+  clínicas dos exames chegam legíveis ao LLM1/LLM2.
+- **Rollback (runbook §4.2) — atenção:** o schema não muda e a
+  migration tem `reverse_code=noop` (não desfaz os dados), mas a imagem
+  N-1 (v0.1.31) lê o prompt **ativo** por nome e o `StrictModel` é
+  `extra="forbid"`: com a v2 dos prompts `llm1`/`llm2` ativa, o LLM1
+  da v0.1.31 receberia `exames_realizados` do prompt novo e falharia
+  o parse. Um rollback de imagem para a v0.1.31 **exige** também
+  reverter o dado (desativar a v2 e reativar a v1 de `llm1` e `llm2`
+  via `manage.py shell` no serviço `migrate`) antes de subir a imagem
+  antiga.
+
 ## [0.1.31] — 2026-11-25
 
 **Lista de usuários do admin com nome completo + correção de teste

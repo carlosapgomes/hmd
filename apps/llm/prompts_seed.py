@@ -62,6 +62,14 @@ _LLM1_SYSTEM_PROMPT = (
     "(ausente) ou incerto (ambíguo) — nunca complete lacunas por inferência.\n"
     "- Pessoas e dados identificadores estão tokenizados no texto (ex.: "
     "<PESSOA_1>, <DATA_1>); cite os tokens, nunca valores reais.\n"
+    "- Exames realizados: extraia TODOS os exames efetivamente realizados em "
+    "exames_realizados (exame, resultado, evidence_spans) e preencha "
+    "exam_datetime_iso (AAAA-MM-DD ou AAAA-MM-DDTHH:MM:SS) para todo exame com "
+    "data/hora associada no laudo (não apenas o mais recente). Se o laudo não "
+    "informar data para o exame, mantenha exam_datetime_iso como null (nunca "
+    "invente data). Nunca inclua em exames_realizados entradas indicando ausência "
+    'de exame (ex.: "Sem Exame", "não realizado", "não consta", "ausente", '
+    '"sem laudo").\n'
     "- Você apenas extrai evidência: não avalie critérios de aceite/recusa nem "
     "aplique limiares clínicos."
 )
@@ -85,6 +93,13 @@ _LLM2_SYSTEM_PROMPT = (
     "reavalie limiares nem suavize a recomendação.\n"
     "- Não invente razões, motivos, dados ou casos anteriores; use apenas o "
     "que foi fornecido ao final da mensagem.\n"
+    "- No summary_text, liste os exames realizados (exames_realizados) com suas "
+    "respectivas datas no formato DD/MM/AAAA (ou DD/MM/AAAA HH:MM quando houver "
+    "hora), ordenados dos mais recentes para os mais antigos seguindo a ordem "
+    'fornecida em exames_realizados. Sinalize explicitamente "sem data '
+    'informada" quando um exame não tiver data no laudo e nunca omita a data '
+    'quando disponível (jamais escreva apenas "exames mais recentes" sem a '
+    "data).\n"
     "- Pessoas e dados identificadores aparecem como tokens (ex.: <PESSOA_1>); "
     "nunca introduza valores reais."
 )
@@ -146,6 +161,11 @@ _LLM1_USER_INSTRUCTIONS = (
     "clínico, linha do tempo, exames, medicações, comorbidades, "
     "contraindicações), incluindo o bloco específico do tipo quando presente "
     "no schema.\n"
+    "- Em exames_realizados, registre todo exame efetivamente realizado com "
+    "exam_datetime_iso (AAAA-MM-DD ou AAAA-MM-DDTHH:MM:SS) sempre que houver "
+    "data/hora no laudo, e evidence_spans; data ausente permanece null e "
+    'entradas de ausência ("Sem Exame", "não realizado", "não consta", '
+    '"ausente", "sem laudo") são proibidas.\n'
     "- Informação ausente no texto → status nao_informado; nunca invente, "
     "complete ou assuma dado não descrito.\n"
     "- Não avalie critérios de aceite/recusa: a avaliação é determinística e "
@@ -158,6 +178,10 @@ _LLM2_USER_INSTRUCTIONS = (
     "(sugestão aceitar/recusar, motivos e resumo do raciocínio), baseado "
     "APENAS nos dados fornecidos ao final desta mensagem (visão estruturada, "
     "política determinística por procedimento e casos anteriores).\n"
+    "- No summary_text, liste os exames de exames_realizados com data em "
+    "DD/MM/AAAA (ou DD/MM/AAAA HH:MM), ordenados dos mais recentes para os "
+    'mais antigos conforme fornecidos, sinalizando "sem data informada" '
+    "quando não houver data no laudo e sem omitir datas disponíveis.\n"
     "- A política fornecida prevalece: onde ela recomenda recusar, reproduza a "
     "recusa com os motivos da política; não suavize nem reavalie limiares.\n"
     "- Nunca invente motivos, exames, valores ou casos anteriores; informação "

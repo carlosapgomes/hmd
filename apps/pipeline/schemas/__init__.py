@@ -27,6 +27,7 @@ from apps.pipeline.schemas.base import (
     Llm1Pedido,
     Llm1Status,
     Llm1TimelineEntry,
+    Llm1TrackedExam,
     ProcedimentoSolicitado,
     StrictModel,
 )
@@ -53,6 +54,7 @@ __all__ = [
     "Llm1Pedido",
     "Llm1Status",
     "Llm1TimelineEntry",
+    "Llm1TrackedExam",
     "Llm2ProcedureRecommendation",
     "Llm2Response",
     "PermicathBlock",

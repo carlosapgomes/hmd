@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from apps.cases.exam_ordering import format_exam_datetime, sort_tracked_exams_most_recent_first
 from apps.cases.procedure_catalog import PROCEDURE_PROFILES
 
 # Perfil do catálogo por tipo (label dos cards e seções).
@@ -129,6 +130,34 @@ def _exames_lines(exames: object) -> list[str]:
     return lines
 
 
+def _exames_realizados_lines(raw_tracked: object) -> list[str]:
+    """Linhas de ``exames_realizados`` ordenadas (mais recentes primeiro) com data pt-BR."""
+    if not isinstance(raw_tracked, list):
+        return []
+    lines: list[str] = []
+    for entry in sort_tracked_exams_most_recent_first(raw_tracked):
+        exam_name = _as_str(entry.get("exam_name")).strip()
+        result_value = _as_str(entry.get("result_value")).strip()
+        if not exam_name or not result_value:
+            continue
+        formatted_date = format_exam_datetime(entry.get("exam_datetime_iso"))
+        date_suffix = f"(data: {formatted_date})" if formatted_date else "(sem data no laudo)"
+        text = f"{exam_name}: {result_value} {date_suffix}"
+        status = _as_str(entry.get("status")).strip()
+        if status and status != "confirmado":
+            text += f" ({status})"
+        lines.append(text)
+    return lines
+
+
+def _exames_section_lines(artifact: dict[str, Any]) -> list[str]:
+    """Seção exames: prioriza ``exames_realizados`` ordenado; fallback para ``exames``."""
+    tracked_lines = _exames_realizados_lines(artifact.get("exames_realizados"))
+    if tracked_lines:
+        return tracked_lines
+    return _exames_lines(artifact.get("exames"))
+
+
 def _medicacoes_lines(medications: object) -> list[str]:
     lines: list[str] = []
     for medication in _as_list(medications):
@@ -193,11 +222,13 @@ def build_structure_sections(structured: object) -> list[dict[str, object]]:
     Cada seção vira linhas exibíveis (nunca o JSON bruto); caso sem artefato
     (ou chave ausente) → linhas vazias, sem explosão.
     """
+    artifact: dict[str, Any] = structured if isinstance(structured, dict) else {}
     sections: list[dict[str, object]] = []
     for key in _STRUCTURE_SECTION_KEYS:
-        artifact = structured if isinstance(structured, dict) else {}
-        raw = artifact.get(key) if isinstance(artifact, dict) else None
-        builder = _SECTION_BUILDERS[key]
-        lines = builder(raw)
+        if key == "exames":
+            lines = _exames_section_lines(artifact)
+        else:
+            builder = _SECTION_BUILDERS[key]
+            lines = builder(artifact.get(key))
         sections.append({"key": key, "title": _STRUCTURE_SECTION_TITLES[key], "lines": lines})
     return sections

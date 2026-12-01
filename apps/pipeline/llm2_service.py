@@ -36,6 +36,7 @@ from django.db import transaction
 from pydantic import ValidationError as PydanticValidationError
 
 from apps.cases.events import CaseEventType
+from apps.cases.exam_ordering import sort_tracked_exams_most_recent_first
 from apps.cases.models import ActorType, Case, CaseEvent, CaseStatus
 from apps.cases.procedure_review import (
     REASON_ANONYMIZATION_MISSING,
@@ -212,6 +213,9 @@ def _build_structured_view(
             pedido["procedimentos_solicitados"] = [
                 procedure_type for procedure_type in raw if procedure_type in types
             ]
+    raw_exams = view.get("exames_realizados")
+    if isinstance(raw_exams, list):
+        view["exames_realizados"] = sort_tracked_exams_most_recent_first(raw_exams)
     return view
 
 

@@ -111,6 +111,7 @@ def _artifact(
         "contexto_clinico": ("Paciente <PESSOA_1> com claudicacao intermitente ha tres meses."),
         "linha_do_tempo": [],
         "exames": exames,
+        "exames_realizados": [],
         "medicacoes": [],
         "comorbidades": [],
         "contraindicacoes": [],

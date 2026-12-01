@@ -425,6 +425,14 @@ falha). Pendências/P2 de backlog: pinagem explícita `evaluate_preop_policy("ne
 78 chars conferir em mobile 390px no próximo smoke verify-hmd; `seed_prompts` local depende de PG dev com
 credenciais default (auth falhou no ambiente do loop — idempotência coberta por testes).
 
+**Change `show-exams-date` — Exames realizados com datas ordenados mais recentes primeiro** (**arquivado** em `2026-12-01-show-exams-date`, 2026-12-01):
+- Implementado em 3 slices verticais TDD via worker Orca Hydrogen (`gemini-4-hydrogen-medium`) + revisão independente (aprovação na 1ª rodada em todos os slices, 0 ciclos de correção):
+  - **Slice 001 (`0fb4170`):** módulo puro `apps/cases/exam_ordering.py` (`is_absent_exam_result`, `format_exam_datetime`, `sort_tracked_exams_most_recent_first` — mais recentes primeiro, sem data ao final, estável), schema aditivo `Llm1TrackedExam` / `exames_realizados` em `Llm1CaseBase` (`exames` da policy intacto), `_count_payload` no LLM1 e visão pré-ordenada/filtrada em `_build_structured_view` (`apps/pipeline/llm2_service.py`).
+  - **Slice 002 (`dbae558`):** atualização dos prompts LLM1/LLM2 em `apps/llm/prompts_seed.py` (extração de `exam_datetime_iso` no LLM1 e listagem com datas `DD/MM/AAAA` mais recentes primeiro no `summary_text` do LLM2) + migration aditiva `apps/llm/migrations/0002_activate_exam_date_prompts.py` (desativa v1 e ativa v2 preservando histórico; no-op em banco vazio).
+  - **Slice 003 (`e09a238`):** seção `Exames` em `apps/cases/presentation.py` (`build_structure_sections`) exibindo `exames_realizados` ordenado com `(data: DD/MM/AAAA)` / `(sem data no laudo)` e fallback retrocompatível para `exames`, mantendo paridade automática entre detalhe médico e painel de auditoria.
+- **Premissa operacional:** anonimização determinística (`ANONYMIZATION_USE_NER = False`, sem planos de reativação do NER); apenas a data de nascimento é tokenizada (`<DATA_1>`), mantendo datas de exames legíveis para LLM1/LLM2.
+- **Gate / Specs:** `ruff check`, `ruff format`, `mypy` (391 arquivos), `pytest` (**2928 passed**); specs promovidas: `llm-pipeline` (+3 requisitos) e `doctor-decision` (+1 requisito).
+
 ## Backlog pós-piloto (fase 2 — dono, 2026-09-15, E2E dev validado)
 
 Cada item abaixo é um change próprio (dono enumerou após validar o fluxo

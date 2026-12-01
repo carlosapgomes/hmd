@@ -19,9 +19,13 @@ Cobre R1–R5:
 
 from __future__ import annotations
 
+import importlib
+from collections.abc import Callable
 from io import StringIO
+from typing import Any, cast
 
 import pytest
+from django.apps import apps as django_apps
 from django.core.management import call_command
 from django.db import IntegrityError
 
@@ -300,3 +304,140 @@ def test_prompt_usage_payload() -> None:
         user_prompt_name("art_perif", "llm1"): 1,
         user_prompt_name("filtro_cava", "llm1"): 1,
     }
+
+
+# ── Change show-exams-date (slice 002): R1, R2 e R3 ─────────────────────────
+
+
+def _get_migration_fn() -> Callable[[Any, Any], None]:
+    """Importa a função ``activate_exam_date_prompts`` da migration 0002."""
+    module = importlib.import_module("apps.llm.migrations.0002_activate_exam_date_prompts")
+    return cast(Callable[[Any, Any], None], module.activate_exam_date_prompts)
+
+
+@pytest.mark.django_db
+def test_llm1_prompts_require_exames_realizados_with_dates_and_forbid_absence() -> None:
+    """R1: prompts LLM1 instruem extração de exames_realizados com datas ISO e proíbem ausência."""
+    _run_seed()
+    system_content = PromptTemplate.get_active_prompt("llm1.system").content
+    user_content = PromptTemplate.get_active_prompt(user_prompt_name("art_perif", "llm1")).content
+    combined = f"{system_content}\n{user_content}".lower()
+
+    assert "exames_realizados" in system_content
+    assert "exam_datetime_iso" in system_content
+    assert "aaaa-mm-dd" in combined
+    assert "aaaa-mm-ddthh:mm:ss" in combined
+    assert "evidence_spans" in combined
+    assert "null" in combined
+    for forbidden in ("sem exame", "não realizado", "não consta", "ausente", "sem laudo"):
+        assert forbidden in combined
+
+    # User prompt também reforça a regra para exames_realizados.
+    assert "exames_realizados" in user_content
+    assert "exam_datetime_iso" in user_content
+
+
+@pytest.mark.django_db
+def test_llm2_prompts_require_dated_exams_most_recent_first_in_summary() -> None:
+    """R2: prompts LLM2 instruem listar exames com datas DD/MM/AAAA mais recentes primeiro."""
+    _run_seed()
+    system_content = PromptTemplate.get_active_prompt("llm2.system").content
+    user_content = PromptTemplate.get_active_prompt(user_prompt_name("art_perif", "llm2")).content
+    combined = f"{system_content}\n{user_content}".lower()
+
+    assert "summary_text" in system_content
+    assert "exames_realizados" in system_content
+    assert "dd/mm/aaaa" in combined
+    assert "dd/mm/aaaa hh:mm" in combined
+    assert "mais recentes para os mais antigos" in combined
+    assert "sem data informada" in combined
+    assert "exames mais recentes" in combined
+
+    # User prompt também reforça a regra para summary_text/exames_realizados.
+    assert "exames_realizados" in user_content
+    assert "dd/mm/aaaa" in user_content.lower()
+
+
+@pytest.mark.django_db
+def test_migration_0002_upgrades_populated_db_preserving_history_and_attachment() -> None:
+    """R3: migration 0002 desativa v1, ativa v2 para llm1/llm2 e não toca ATTACHMENT_VERIFICATION."""
+    activate_fn = _get_migration_fn()
+
+    llm_pipeline_names = [name for name in PROMPT_SEED_CONTENTS if name != ATTACHMENT_VERIFICATION]
+    assert len(llm_pipeline_names) == 30
+
+    for name in llm_pipeline_names:
+        PromptTemplate.objects.create(
+            name=name,
+            version=1,
+            content=f"conteudo antigo v1 de {name}",
+            is_active=True,
+        )
+    sentinel_attachment = "conteudo customizado de ATTACHMENT_VERIFICATION"
+    PromptTemplate.objects.create(
+        name=ATTACHMENT_VERIFICATION,
+        version=1,
+        content=sentinel_attachment,
+        is_active=True,
+    )
+
+    activate_fn(django_apps, None)
+
+    assert PromptTemplate.objects.filter(is_active=True).count() == 31
+    for name in llm_pipeline_names:
+        versions = list(PromptTemplate.objects.filter(name=name).order_by("version"))
+        assert [v.version for v in versions] == [1, 2], name
+        assert versions[0].is_active is False
+        assert versions[0].content == f"conteudo antigo v1 de {name}"
+        assert versions[1].is_active is True
+        assert versions[1].content == PROMPT_SEED_CONTENTS[name]
+
+    attachment_versions = list(
+        PromptTemplate.objects.filter(name=ATTACHMENT_VERIFICATION).order_by("version")
+    )
+    assert len(attachment_versions) == 1
+    assert attachment_versions[0].version == 1
+    assert attachment_versions[0].is_active is True
+    assert attachment_versions[0].content == sentinel_attachment
+
+
+@pytest.mark.django_db
+def test_migration_0002_noop_on_empty_db_then_seed_creates_v1() -> None:
+    """R3: em banco vazio, migration é no-op e seed_prompts cria v1 já atualizada."""
+    activate_fn = _get_migration_fn()
+
+    activate_fn(django_apps, None)
+    assert PromptTemplate.objects.count() == 0
+
+    _run_seed()
+    assert PromptTemplate.objects.count() == 31
+    assert PromptTemplate.objects.filter(is_active=True).count() == 31
+    for name in PROMPT_SEED_CONTENTS:
+        active = PromptTemplate.get_active_prompt(name)
+        assert active.version == 1
+        assert active.content == PROMPT_SEED_CONTENTS[name]
+
+
+@pytest.mark.django_db
+def test_migration_0002_is_idempotent() -> None:
+    """R3: reexecutar migration 0002 em banco já atualizado é no-op."""
+    activate_fn = _get_migration_fn()
+
+    _run_seed()
+    before_count = PromptTemplate.objects.count()
+
+    activate_fn(django_apps, None)
+    assert PromptTemplate.objects.count() == before_count
+    for name in PROMPT_SEED_CONTENTS:
+        active = PromptTemplate.get_active_prompt(name)
+        assert active.version == 1
+
+    # Também é idempotente após upgrade v1 -> v2.
+    PromptTemplate.objects.filter(name="llm1.system").update(content="conteudo antigo")
+    activate_fn(django_apps, None)
+    assert PromptTemplate.objects.filter(name="llm1.system").count() == 2
+    assert PromptTemplate.get_active_prompt("llm1.system").version == 2
+
+    activate_fn(django_apps, None)
+    assert PromptTemplate.objects.filter(name="llm1.system").count() == 2
+    assert PromptTemplate.get_active_prompt("llm1.system").version == 2

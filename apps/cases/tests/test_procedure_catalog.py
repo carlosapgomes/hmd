@@ -18,10 +18,17 @@ from django.core.management import call_command
 
 from apps.cases.procedure_catalog import (
     CRITERIA_SECTIONS,
+    PROCEDURE_GROUPS,
     PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
     CriteriaSection,
     catalog_problems,
+    get_criteria_section,
+    get_procedure_group,
     get_procedure_profile,
+    group_contains_procedure,
+    groups_for_procedure,
+    safe_procedure_label,
 )
 
 # Ordem canônica da tabela da fonte clínica (§2 do plano) + neurointervenção
@@ -274,3 +281,80 @@ def test_verify_command_idempotent() -> None:
     assert first.getvalue() == second.getvalue()
     assert "14" in first.getvalue()
     assert "S1" in first.getvalue()
+
+
+def test_uncataloged_procedure_profile() -> None:
+    """Slice 001 R1: nao_catalogado tem label próprio, sem seção S1-S8 e com suporte anestésico."""
+    assert UNCATALOGED_PROCEDURE_TYPE == "nao_catalogado"
+    profile = get_procedure_profile(UNCATALOGED_PROCEDURE_TYPE)
+    assert profile.procedure_type == "nao_catalogado"
+    assert profile.label == "Procedimento não catalogado"
+    assert profile.criteria_section is None
+    assert profile.anesthetic_support is True
+    assert get_criteria_section(UNCATALOGED_PROCEDURE_TYPE) is None
+
+
+def test_procedure_groups_closed_7_groups() -> None:
+    """Slice 001 R1: exatamente 7 grupos fechados cobrindo 14 catalogados + nao_catalogado."""
+    expected_groups = {
+        "cardiologia": ("Cardiologia", ("cat_cardiaco", "angio_coronariana"), False),
+        "angioplastia_membros": (
+            "Angioplastia de membros",
+            ("angio_art_perif", "angio_venosa_central", "angio_fav"),
+            False,
+        ),
+        "arteriografia": ("Arteriografia", ("art_perif",), False),
+        "filtro_veia_cava": ("Filtro de veia cava", ("filtro_cava",), False),
+        "implante_permicath": ("Implante de permicath", ("permicath",), False),
+        "neurointervencao": (
+            "Neurointervenção",
+            ("art_cerebral", "angio_carotidas", "neurointerv"),
+            False,
+        ),
+        "radiointervencao": (
+            "Radiointervenção",
+            ("flebografia", "dren_biliar", "nefrostomia", "nao_catalogado"),
+            True,
+        ),
+    }
+    assert len(PROCEDURE_GROUPS) == 7
+    by_slug = {g.slug: g for g in PROCEDURE_GROUPS}
+    assert set(by_slug) == set(expected_groups)
+    for slug, (label, types, is_catch_all) in expected_groups.items():
+        group = by_slug[slug]
+        assert group.label == label
+        assert group.procedure_types == types
+        assert group.is_catch_all is is_catch_all
+
+
+def test_group_helpers() -> None:
+    """Slice 001 R2: get_procedure_group, group_contains_procedure e groups_for_procedure."""
+    cardio = get_procedure_group("cardiologia")
+    assert cardio.label == "Cardiologia"
+
+    with pytest.raises(KeyError, match="inexistente"):
+        get_procedure_group("inexistente")
+
+    assert group_contains_procedure("cardiologia", "cat_cardiaco") is True
+    assert group_contains_procedure("cardiologia", "art_perif") is False
+    assert group_contains_procedure("radiointervencao", "nao_catalogado") is True
+    assert group_contains_procedure("cardiologia", "nao_catalogado") is False
+
+    groups = groups_for_procedure("angio_carotidas")
+    assert [g.slug for g in groups] == ["neurointervencao"]
+    assert groups_for_procedure("desconhecido") == ()
+
+
+def test_safe_procedure_label() -> None:
+    """Slice 001 R2: safe_procedure_label nunca lança KeyError e respeita custom_label."""
+    assert safe_procedure_label("cat_cardiaco") == "Cateterismo cardíaco"
+    assert safe_procedure_label("nao_catalogado") == "Procedimento não catalogado"
+    assert (
+        safe_procedure_label("nao_catalogado", custom_label="Embolização esplênica")
+        == "Embolização esplênica"
+    )
+    assert safe_procedure_label("nao_catalogado", custom_label="   ") == (
+        "Procedimento não catalogado"
+    )
+    assert safe_procedure_label("codigo_legado_removido") == "codigo_legado_removido"
+    assert safe_procedure_label("codigo_legado_removido", custom_label="Legado") == "Legado"

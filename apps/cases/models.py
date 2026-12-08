@@ -25,7 +25,7 @@ from django.db import models, transaction
 from django_fsm import RETURN_VALUE, FSMField, FSMModelMixin, TransitionNotAllowed, transition
 
 from apps.cases.events import CaseEventType, case_status_event_type
-from apps.cases.procedure_catalog import get_procedure_profile
+from apps.cases.procedure_catalog import get_procedure_group, get_procedure_profile
 
 if TYPE_CHECKING:
     from django.db.models.base import ModelBase
@@ -239,6 +239,10 @@ class Case(FSMModelMixin, models.Model):
     transport_type = models.CharField(
         max_length=16, choices=TransportType.choices, null=True, blank=True
     )
+
+    # Grupo de entrada NIR/SUREM (grupos-exames-surem, slice 001, D2): vazio
+    # ("") em casos históricos; validado contra PROCEDURE_GROUPS quando preenchido.
+    declared_group = models.CharField(max_length=30, blank=True, default="")
 
     # Artefatos do pipeline LLM (change llm-pipeline-per-type, D10): os 4
     # campos nascem na migration ÚNICA do slice 004 (dono definido; os slices
@@ -974,6 +978,28 @@ class Case(FSMModelMixin, models.Model):
         """
         self._run_transition(self._fsm_close_as_reappearance, user=user, role=role)
 
+    def clean(self) -> None:
+        super().clean()
+        if self.declared_group:
+            _validate_declared_group(self.declared_group)
+
+    def save(
+        self,
+        *,
+        force_insert: bool | tuple[ModelBase, ...] = False,
+        force_update: bool = False,
+        using: str | None = None,
+        update_fields: Iterable[str] | None = None,
+    ) -> None:
+        if self.declared_group:
+            _validate_declared_group(self.declared_group)
+        super().save(
+            force_insert=force_insert,
+            force_update=force_update,
+            using=using,
+            update_fields=update_fields,
+        )
+
 
 def case_document_upload_path(instance: CaseDocument, filename: str) -> str:
     """Path de storage seguro do documento do relatório (R1/D1).
@@ -1022,6 +1048,16 @@ class CaseDocument(models.Model):
         return f"CaseDocument {self.case_id} [{self.position}] {self.original_filename}"
 
 
+def _validate_declared_group(declared_group: str) -> None:
+    """Valida ``Case.declared_group`` contra ``PROCEDURE_GROUPS`` quando preenchido."""
+    try:
+        get_procedure_group(declared_group)
+    except KeyError:
+        raise ValidationError(
+            {"declared_group": f"grupo fora do catálogo: {declared_group!r}"}
+        ) from None
+
+
 def _validate_procedure_type_in_catalog(procedure_type: str) -> None:
     """Fail-fast (R1): tipo fora do catálogo é rejeitado nomeando o tipo.
 
@@ -1056,6 +1092,7 @@ class CaseProcedure(models.Model):
 
     case = models.ForeignKey(Case, on_delete=models.CASCADE, related_name="procedures")
     procedure_type = models.CharField(max_length=20)
+    custom_label = models.CharField(max_length=120, blank=True, default="")
     declared_by_nir = models.BooleanField(default=False)
     detection_status = models.CharField(
         max_length=20,
@@ -1109,6 +1146,50 @@ class CaseProcedure(models.Model):
 
     def __str__(self) -> str:
         return f"CaseProcedure {self.case_id} [{self.procedure_type}]"
+
+
+class ProcedureSpecialtyRouting(models.Model):
+    """Associação M:N editável entre tipo de procedimento e especialidade médica (R3)."""
+
+    procedure_type = models.CharField(max_length=20)
+    specialty = models.ForeignKey(
+        "accounts.DoctorSpecialty",
+        on_delete=models.PROTECT,
+        related_name="procedure_routings",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["procedure_type", "specialty"],
+                name="uniq_procedure_specialty_routing",
+            ),
+        ]
+        verbose_name = "Roteamento de procedimento por especialidade"
+        verbose_name_plural = "Roteamentos de procedimento por especialidade"
+
+    def clean(self) -> None:
+        super().clean()
+        _validate_procedure_type_in_catalog(self.procedure_type)
+
+    def save(
+        self,
+        *,
+        force_insert: bool | tuple[ModelBase, ...] = False,
+        force_update: bool = False,
+        using: str | None = None,
+        update_fields: Iterable[str] | None = None,
+    ) -> None:
+        _validate_procedure_type_in_catalog(self.procedure_type)
+        super().save(
+            force_insert=force_insert,
+            force_update=force_update,
+            using=using,
+            update_fields=update_fields,
+        )
+
+    def __str__(self) -> str:
+        return f"{self.procedure_type} -> {self.specialty}"
 
 
 class CaseEvent(models.Model):

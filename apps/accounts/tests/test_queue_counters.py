@@ -264,3 +264,35 @@ def test_scheduler_queue_page_shows_nonzero_badges(client: Client) -> None:
 
     assert 'data-count="2"' in body
     assert 'data-count="1"' in body
+
+
+@pytest.mark.django_db
+def test_doctor_counters_follow_many_to_many_routing() -> None:
+    """Slice 002 R2/R5: contadores usam roteamento M:N (seed e múltiplas especialidades)."""
+    from apps.cases.models import ProcedureSpecialtyRouting
+
+    creator = _create_user("cnt-mn-nir", ("nir",))
+    neuro_doc = _create_user("cnt-mn-neuro", ("doctor",))
+    _assign_specialties(neuro_doc, ("neuro",))
+    angio_doc = _create_user("cnt-mn-angio", ("doctor",))
+    _assign_specialties(angio_doc, ("angio",))
+    radio_doc = _create_user("cnt-mn-radio", ("doctor",))
+    _assign_specialties(radio_doc, ("radio",))
+
+    _make_case(creator, CaseStatus.AWAITING_DOCTOR, ("angio_carotidas",))
+    _make_case(creator, CaseStatus.AWAITING_DOCTOR, ("flebografia",))
+    _make_case(creator, CaseStatus.AWAITING_DOCTOR, ("nao_catalogado",))
+
+    # Seed inicial: angio_carotidas -> neuro; flebografia/nao_catalogado -> radio
+    assert queue_counters(_request_for(neuro_doc, "doctor"))["doctor_pending_count"] == 1  # type: ignore[arg-type]
+    assert queue_counters(_request_for(angio_doc, "doctor"))["doctor_pending_count"] == 0  # type: ignore[arg-type]
+    assert queue_counters(_request_for(radio_doc, "doctor"))["doctor_pending_count"] == 2  # type: ignore[arg-type]
+
+    # Vincula angio_carotidas também a angio (M:N)
+    angio_spec = DoctorSpecialty.objects.get(name="angio")
+    ProcedureSpecialtyRouting.objects.get_or_create(
+        procedure_type="angio_carotidas",
+        specialty=angio_spec,
+    )
+    assert queue_counters(_request_for(neuro_doc, "doctor"))["doctor_pending_count"] == 1  # type: ignore[arg-type]
+    assert queue_counters(_request_for(angio_doc, "doctor"))["doctor_pending_count"] == 1  # type: ignore[arg-type]

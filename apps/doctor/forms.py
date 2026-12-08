@@ -22,16 +22,13 @@ from typing import Any
 
 from django import forms
 
-from apps.cases.models import Case, DoctorDisposition
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.models import Case, CaseProcedure, DoctorDisposition, ProcedureSpecialtyRouting
+from apps.cases.procedure_catalog import VALID_DOCTOR_SUBTYPES, safe_procedure_label
 from apps.cases.procedures import get_declared_procedure_types
+from apps.cases.routing import FALLBACK_SPECIALTY
 
-# Perfil do catálogo por tipo (rótulo/subtipo das seções de decisão).
-_LABEL_BY_TYPE: dict[str, str] = {
-    profile.procedure_type: profile.label for profile in PROCEDURE_PROFILES
-}
-_SUBTYPE_BY_TYPE: dict[str, str] = {
-    profile.procedure_type: profile.doctor_subtipo for profile in PROCEDURE_PROFILES
+_SUBTYPE_INDEX: dict[str, int] = {
+    subtype: index for index, subtype in enumerate(VALID_DOCTOR_SUBTYPES)
 }
 
 # Nomes dos campos dinâmicos por procedimento declarado (R1): a convenção usa
@@ -61,12 +58,25 @@ class DoctorDecisionForm(forms.Form):
 
     case: Case | None
     declared_types: tuple[str, ...]
+    _labels_by_type: dict[str, str]
+    _subtypes_by_type: dict[str, str]
 
     def __init__(self, *args: Any, case: Case | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.case = case
         declared_types = tuple(get_declared_procedure_types(case)) if case is not None else ()
         self.declared_types = declared_types
+        custom_labels: dict[str, str] = {}
+        if case is not None and declared_types:
+            custom_labels = dict(
+                CaseProcedure.objects.filter(
+                    case=case, declared_by_nir=True, procedure_type__in=declared_types
+                ).values_list("procedure_type", "custom_label")
+            )
+        self._labels_by_type = {
+            pt: safe_procedure_label(pt, custom_labels.get(pt, "")) for pt in declared_types
+        }
+        self._subtypes_by_type = self._load_subtypes(declared_types)
         for procedure_type in declared_types:
             self.fields[self._field_name(procedure_type, _DISPOSITION_SUFFIX)] = forms.ChoiceField(
                 label="Decisão",
@@ -78,6 +88,25 @@ class DoctorDecisionForm(forms.Form):
                 widget=forms.Textarea(attrs={"rows": 2}),
                 required=False,
             )
+
+    @staticmethod
+    def _load_subtypes(declared_types: tuple[str, ...]) -> dict[str, str]:
+        if not declared_types:
+            return {}
+        by_type: dict[str, set[str]] = {}
+        for pt, specialty_name in ProcedureSpecialtyRouting.objects.filter(
+            procedure_type__in=declared_types
+        ).values_list("procedure_type", "specialty__name"):
+            by_type.setdefault(pt, set()).add(specialty_name)
+        return {
+            pt: ", ".join(
+                sorted(
+                    by_type.get(pt) or {FALLBACK_SPECIALTY},
+                    key=lambda s: (_SUBTYPE_INDEX.get(s, len(_SUBTYPE_INDEX)), s),
+                )
+            )
+            for pt in declared_types
+        }
 
     @staticmethod
     def _field_name(procedure_type: str, suffix: str) -> str:
@@ -95,7 +124,7 @@ class DoctorDecisionForm(forms.Form):
         if cleaned is None:
             cleaned = {}
         for procedure_type in self.declared_types:
-            label = _LABEL_BY_TYPE.get(procedure_type, procedure_type)
+            label = self._labels_by_type.get(procedure_type, safe_procedure_label(procedure_type))
             disposition = str(
                 cleaned.get(self._field_name(procedure_type, _DISPOSITION_SUFFIX)) or ""
             )
@@ -140,8 +169,10 @@ class DoctorDecisionForm(forms.Form):
         """
         return [
             {
-                "label": _LABEL_BY_TYPE.get(procedure_type, procedure_type),
-                "subtype": _SUBTYPE_BY_TYPE.get(procedure_type, ""),
+                "label": self._labels_by_type.get(
+                    procedure_type, safe_procedure_label(procedure_type)
+                ),
+                "subtype": self._subtypes_by_type.get(procedure_type, ""),
                 "disposition_field": self[self._field_name(procedure_type, _DISPOSITION_SUFFIX)],
                 "reason_field": self[self._field_name(procedure_type, _REASON_SUFFIX)],
             }

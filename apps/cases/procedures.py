@@ -31,14 +31,19 @@ from apps.cases.models import (
     DetectionStatus,
     DoctorDisposition,
 )
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    safe_procedure_label,
+)
 
 if TYPE_CHECKING:
     from apps.accounts.models import User
 
-# Ordem canônica: índice do tipo no registro do catálogo (R5).
+# Ordem canônica: índice do tipo no registro do catálogo (R5) + nao_catalogado.
 _CATALOG_ORDER: dict[str, int] = {
-    profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
+    **{profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)},
+    UNCATALOGED_PROCEDURE_TYPE: len(PROCEDURE_PROFILES),
 }
 
 _VALID_DETECTION_STATUSES = frozenset(
@@ -49,9 +54,14 @@ _VALID_DOCTOR_DISPOSITIONS = frozenset(
 )
 
 
+def _canonical_sort_key(procedure_type: str) -> tuple[int, str]:
+    """Chave de ordenação canônica (tipos legados/fora do catálogo vão por último)."""
+    return (_CATALOG_ORDER.get(procedure_type, len(_CATALOG_ORDER)), procedure_type)
+
+
 def _canonical_order(procedure_types: Iterable[str]) -> tuple[str, ...]:
     """Ordena um conjunto de tipos na ordem do catálogo (sem duplicatas)."""
-    return tuple(sorted(set(procedure_types), key=_CATALOG_ORDER.__getitem__))
+    return tuple(sorted(set(procedure_types), key=_canonical_sort_key))
 
 
 def _validate_catalog_type(procedure_type: str) -> None:
@@ -273,7 +283,7 @@ def record_doctor_procedure_decisions(
             entries.append((procedure_type, disposition, str(reason or "").strip()))
         if not entries:
             raise ValueError("registre ao menos uma decisão por procedimento")
-        entries.sort(key=lambda entry: _CATALOG_ORDER[entry[0]])
+        entries.sort(key=lambda entry: _canonical_sort_key(entry[0]))
 
         decided_at = timezone.now()
         for procedure_type, disposition, reason in entries:
@@ -320,13 +330,13 @@ def record_doctor_procedure_decisions(
 def get_declared_procedure_types(case: Case) -> tuple[str, ...]:
     """Conjunto declarado pelo NIR, ordenado pelo catálogo (caso sem rows → ())."""
     rows = CaseProcedure.objects.filter(case=case, declared_by_nir=True)
-    return tuple(sorted((row.procedure_type for row in rows), key=_CATALOG_ORDER.__getitem__))
+    return tuple(sorted((row.procedure_type for row in rows), key=_canonical_sort_key))
 
 
 def get_detected_procedure_types(case: Case) -> tuple[str, ...]:
     """Conjunto detectado, ordenado pelo catálogo (só rows com status DETECTED)."""
     rows = CaseProcedure.objects.filter(case=case, detection_status=DetectionStatus.DETECTED)
-    return tuple(sorted((row.procedure_type for row in rows), key=_CATALOG_ORDER.__getitem__))
+    return tuple(sorted((row.procedure_type for row in rows), key=_canonical_sort_key))
 
 
 def selection_key(procedure_types: Iterable[str]) -> str:
@@ -339,6 +349,5 @@ def selection_key(procedure_types: Iterable[str]) -> str:
 
 def format_procedure_selection(procedure_types: Iterable[str]) -> str:
     """Label legível dos tipos na ordem canônica, ex.: 'A + B' (R5)."""
-    labels_by_type = {profile.procedure_type: profile.label for profile in PROCEDURE_PROFILES}
     ordered = _canonical_order(procedure_types)
-    return " + ".join(labels_by_type[procedure_type] for procedure_type in ordered)
+    return " + ".join(safe_procedure_label(procedure_type) for procedure_type in ordered)

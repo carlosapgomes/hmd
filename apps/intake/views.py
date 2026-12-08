@@ -89,7 +89,6 @@ from apps.cases.procedure_review import (
     latest_review_event,
     source_fingerprint_for_case,
 )
-from apps.cases.procedures import get_declared_procedure_types
 from apps.cases.reappearance import (
     ConferenceResponseOutcome,
     ReappearanceDriftError,
@@ -914,13 +913,13 @@ def _assemble_case_detail_context(
             initial: dict[str, object] = {"source_fingerprint": fingerprint or ""}
             if review is not None:
                 initial["review_event_id"] = review.pk
-            declared = get_declared_procedure_types(case)
-            if len(declared) == 1:
-                initial["procedure_type"] = declared[0]
+            if case.declared_group:
+                initial["declared_group"] = case.declared_group
             form = ProcedureReviewForm(initial=initial)
 
     return {
         "case": case,
+        "declared_group_label": _declared_group_label(case),
         "status_label": case.get_status_display(),
         "documents": documents,
         "pdf_items": pdf_items,
@@ -1438,11 +1437,11 @@ def procedure_review_confirm(request: HttpRequest, case_id: uuid.UUID) -> HttpRe
         case_id=case_id,
     )
     detail_url = reverse("intake:case_detail", args=[case.case_id])
-    selected = request.POST.getlist("procedure_type")
+    selected = request.POST.getlist("declared_group")
     form = ProcedureReviewForm(request.POST)
     valid = form.is_valid()
     if len(selected) != 1:
-        form.add_error("procedure_type", "Selecione exatamente um procedimento do catálogo.")
+        form.add_error("declared_group", "Selecione exatamente um grupo do catálogo.")
         valid = False
     if valid:
         try:
@@ -1450,7 +1449,7 @@ def procedure_review_confirm(request: HttpRequest, case_id: uuid.UUID) -> HttpRe
                 case=case,
                 user=user,
                 role=active_role,
-                procedure_type=form.cleaned_data["procedure_type"],
+                declared_group=form.cleaned_data["declared_group"],
                 review_acknowledged=form.cleaned_data["review_acknowledged"],
                 review_justification=form.cleaned_data["review_justification"],
                 review_event_id=form.cleaned_data["review_event_id"],
@@ -1521,9 +1520,7 @@ def procedure_review_confirm(request: HttpRequest, case_id: uuid.UUID) -> HttpRe
     display_form = ProcedureReviewForm(display_data)
     display_form.is_valid()
     if len(selected) != 1:
-        display_form.add_error(
-            "procedure_type", "Selecione exatamente um procedimento do catálogo."
-        )
+        display_form.add_error("declared_group", "Selecione exatamente um grupo do catálogo.")
     for message in form.non_field_errors():
         display_form.add_error(None, message)
     full_case = get_object_or_404(

@@ -568,3 +568,39 @@ def test_rollback_on_injected_error(
     assert case.events.count() == events_before
     assert case.locked_until is None
     assert enqueue_recorder == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_confirm_grouped_case_keep_and_switch_group(
+    other_nir_user: User,
+    nir_user: User,
+    enqueue_recorder: list[uuid.UUID],
+) -> None:
+    """Slice 004 (R4): confirmação NIR em 7 grupos SUREM (manter e trocar grupo)."""
+    case = _make_marked_retained_case(nir_user)
+    case.declared_group = "cardiologia"
+    case.save(update_fields=["declared_group"])
+    review = _review_event(case)
+    fingerprint = source_fingerprint_for_case(case)
+
+    result = confirm_case_procedure_review(
+        case=case,
+        user=other_nir_user,
+        role=NIR_ROLE,
+        declared_group="neurointervencao",
+        review_acknowledged="on",
+        review_justification="Relatorio descreve procedimento neurovascular.",
+        review_event_id=review.pk,
+        source_fingerprint=fingerprint,
+    )
+    result.refresh_from_db()
+    assert result.declared_group == "neurointervencao"
+    assert result.manual_review_required is False
+    confirmation = CaseEvent.objects.get(
+        case=case, event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED
+    )
+    assert confirmation.actor == other_nir_user
+    assert confirmation.payload["previous_declared_group"] == "cardiologia"
+    assert confirmation.payload["confirmed_group"] == "neurointervencao"
+    assert confirmation.payload["selection_changed"] is True
+    assert enqueue_recorder == [case.case_id]

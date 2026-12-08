@@ -68,3 +68,54 @@ def test_out_of_catalog_rejected() -> None:
         reconcile_procedures(("art_perif",), ("endoscopia",))
     with pytest.raises(ValueError, match="fora do catálogo"):
         reconcile_procedures(("art_perif", "inexistente"), ("art_perif",))
+
+
+def test_reconcile_group_multiple_intra_group_no_divergence() -> None:
+    """Slice 004 (R2): múltiplos procedimentos do mesmo grupo passam sem divergência."""
+    from apps.pipeline.procedure_reconciliation import reconcile_group_with_detected
+
+    result = reconcile_group_with_detected("cardiologia", ("cat_cardiaco", "angio_coronariana"))
+    assert result.has_divergence is False
+    assert result.in_group == ("cat_cardiaco", "angio_coronariana")
+    assert result.out_of_group == ()
+    assert result.classification() == {
+        "cat_cardiaco": "match",
+        "angio_coronariana": "match",
+    }
+
+
+def test_reconcile_group_uncataloged_only_compatible_with_radiointervencao() -> None:
+    """Slice 004 (R2): nao_catalogado só é compatível com radiointervencao."""
+    from apps.pipeline.procedure_reconciliation import reconcile_group_with_detected
+
+    ok = reconcile_group_with_detected("radiointervencao", ("nao_catalogado",))
+    assert ok.has_divergence is False
+    assert ok.in_group == ("nao_catalogado",)
+
+    div = reconcile_group_with_detected("cardiologia", ("nao_catalogado",))
+    assert div.has_divergence is True
+    assert div.in_group == ()
+    assert div.out_of_group == ("nao_catalogado",)
+
+
+def test_reconcile_group_empty_or_out_of_group_diverges() -> None:
+    """Slice 004 (R2): 0 detectados ou qualquer tipo fora do grupo → divergência."""
+    from apps.pipeline.procedure_reconciliation import reconcile_group_with_detected
+
+    empty = reconcile_group_with_detected("cardiologia", ())
+    assert empty.has_divergence is True
+    assert empty.classification() == {}
+
+    mixed = reconcile_group_with_detected("cardiologia", ("cat_cardiaco", "nefrostomia"))
+    assert mixed.has_divergence is True
+    assert mixed.in_group == ("cat_cardiaco",)
+    assert mixed.out_of_group == ("nefrostomia",)
+    assert mixed.classification() == {
+        "cat_cardiaco": "match",
+        "nefrostomia": "missing_declaration",
+    }
+
+    with pytest.raises(ValueError, match="grupo fora do catálogo"):
+        reconcile_group_with_detected("inexistente", ("cat_cardiaco",))
+    with pytest.raises(ValueError, match="fora do catálogo"):
+        reconcile_group_with_detected("cardiologia", ("endoscopia",))

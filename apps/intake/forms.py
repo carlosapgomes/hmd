@@ -26,7 +26,7 @@ from django import forms
 from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
 
-from apps.cases.procedure_catalog import PROCEDURE_GROUPS, PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import PROCEDURE_GROUPS
 
 # Ordem canônica dos 7 grupos SUREM (grupos-exames-surem, slice 003, R1).
 # A opção vazia é o placeholder do select canônico: sem ela o navegador
@@ -247,36 +247,36 @@ class PostClosureIssueForm(forms.Form):
 # (confirm-nir-procedure-review, slice 002, R3/D2) — seleção única, sem
 # pacote/multiselect; a cardinalidade de campo repetido é validada na view
 # via ``request.POST.getlist`` (o ChoiceField sozinho toma o último valor).
-_PROCEDURE_REVIEW_CHOICES = tuple(
-    (profile.procedure_type, profile.label) for profile in PROCEDURE_PROFILES
-)
+_GROUP_REVIEW_CHOICES = tuple((group.slug, group.label) for group in PROCEDURE_GROUPS)
 
 
 class ProcedureReviewForm(forms.Form):
-    """Confirmação explícita do procedimento pelo NIR (slice 002, R3/D2).
+    """Confirmação explícita do grupo SUREM pelo NIR (slice 004, R4).
 
-    Select único dos 14 tipos (atual pré-selecionado pela view, inclusive
-    não detectado), justificativa livre de 1–500 caracteres úteis após trim
-    (sem NUL, sem truncamento silencioso) e confirmação explícita de leitura
-    — sem nenhum campo de upload. Os limites espelham os do serviço
+    Select único dos 7 grupos SUREM (atual pré-selecionado pela view),
+    justificativa livre de 1–500 caracteres úteis após trim (sem NUL, sem
+    truncamento silencioso) e confirmação explícita de leitura — sem nenhum
+    campo de upload. Os limites espelham os do serviço
     ``confirm_case_procedure_review`` (a defesa de mutação continua nele);
     revisão e fingerprint viajam em hidden fields para a revalidação
     transacional da fonte vigente.
     """
 
-    procedure_type = forms.ChoiceField(
-        label="Procedimento confirmado",
+    declared_group = forms.ChoiceField(
+        label="Grupo confirmado",
         required=True,
-        choices=_PROCEDURE_REVIEW_CHOICES,
+        choices=_GROUP_REVIEW_CHOICES,
         error_messages={
-            "required": "Selecione o procedimento confirmado.",
-            "invalid_choice": "Selecione um procedimento válido do catálogo.",
+            "required": "Selecione o grupo confirmado.",
+            "invalid_choice": "Selecione um grupo válido do catálogo.",
         },
         widget=forms.Select(
             attrs={
                 "class": "form-select",
                 "data-procedure-combobox": "",
-                "data-combobox-placeholder": "Digite para buscar — ex.: cateterismo, nefrostomia…",
+                "data-combobox-placeholder": (
+                    "Digite para buscar — ex.: cardiologia, neurointervenção…"
+                ),
             },
         ),
     )

@@ -101,6 +101,7 @@ def _artifact(
     return {
         "pedido": {
             "procedimentos_solicitados": procedure_types,
+            "procedimento_nao_catalogado_nome": None,
             "evidence_spans": [
                 {
                     "field_path": "pedido.procedimentos_solicitados",

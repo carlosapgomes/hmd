@@ -194,10 +194,12 @@ class TestPedidoCatalogLiteral:
     """R4: detecção livre no catálogo — o schema do pedido aceita os 14 tipos."""
 
     def test_schema_enum_covers_full_catalog(self) -> None:
+        from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
         schema = Llm1Pedido.model_json_schema()
         enum = schema["properties"]["procedimentos_solicitados"]["items"]["enum"]
-        assert sorted(enum) == sorted(CATALOG_TYPES)
-        assert len(enum) == 14
+        assert sorted(enum) == sorted([*CATALOG_TYPES, UNCATALOGED_PROCEDURE_TYPE])
+        assert len(enum) == 15
 
     def test_accepts_any_catalog_type(self) -> None:
         pedido = Llm1Pedido.model_validate(
@@ -534,3 +536,75 @@ class TestLlm1TrackedExam:
         _assert_absent(normalized, "oneOf")
         _assert_object_nodes_strict(normalized)
         assert "exames_realizados" in normalized["properties"]
+
+
+class TestGroupSchemaAndUncataloged:
+    """Slice 004 (R1): schema por grupo SUREM e suporte a nao_catalogado."""
+
+    def test_procedimento_solicitado_includes_nao_catalogado(self) -> None:
+        from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+        from apps.pipeline.schemas.base import ProcedimentoSolicitado
+
+        allowed = set(get_args(ProcedimentoSolicitado))
+        assert UNCATALOGED_PROCEDURE_TYPE in allowed
+        assert set(CATALOG_TYPES).issubset(allowed)
+
+    def test_nao_catalogado_requires_nome_and_evidence_spans(self) -> None:
+        base_pedido = {
+            "procedimentos_solicitados": ["nao_catalogado"],
+            "evidence_spans": [_span("pedido.procedimentos_solicitados", "biópsia hepática")],
+        }
+        parsed = Llm1Pedido.model_validate(
+            {**base_pedido, "procedimento_nao_catalogado_nome": "Biópsia hepática"}
+        )
+        assert parsed.procedimento_nao_catalogado_nome == "Biópsia hepática"
+
+        with pytest.raises(ValidationError):
+            Llm1Pedido.model_validate({**base_pedido, "procedimento_nao_catalogado_nome": None})
+
+        with pytest.raises(ValidationError):
+            Llm1Pedido.model_validate({**base_pedido, "procedimento_nao_catalogado_nome": "   "})
+
+        with pytest.raises(ValidationError):
+            Llm1Pedido.model_validate(
+                {
+                    "procedimentos_solicitados": ["nao_catalogado"],
+                    "procedimento_nao_catalogado_nome": "Biópsia hepática",
+                    "evidence_spans": [],
+                }
+            )
+
+    def test_build_llm1_schema_angioplastia_membros_makes_angio_fav_optional(self) -> None:
+        model = build_llm1_schema("angioplastia_membros")
+        payload_none = {**_case_base_payload(), "angio_fav": None}
+        payload_none["pedido"] = {
+            "procedimentos_solicitados": ["angio_art_perif"],
+            "evidence_spans": [_span("pedido.procedimentos_solicitados", "angioplastia arterial")],
+        }
+        parsed_none = model.model_validate(payload_none)
+        assert getattr(parsed_none, "angio_fav") is None
+
+        payload_with_fav = {
+            **payload_none,
+            "angio_fav": {"access_state": _claim_payload()},
+        }
+        parsed_fav = model.model_validate(payload_with_fav)
+        assert getattr(parsed_fav, "angio_fav") is not None
+
+        normalized = normalize_schema_for_response_format(model)
+        _assert_absent(normalized, "oneOf")
+        _assert_object_nodes_strict(normalized)
+        assert "angio_fav" in normalized["properties"]
+
+    def test_build_llm1_schema_for_other_groups_and_invalid_group(self) -> None:
+        filtro_model = build_llm1_schema("filtro_veia_cava")
+        assert "filtro_cava" in filtro_model.model_fields
+
+        permicath_model = build_llm1_schema("implante_permicath")
+        assert "permicath" in permicath_model.model_fields
+
+        cardio_model = build_llm1_schema("cardiologia")
+        assert set(cardio_model.model_fields) == set(Llm1CaseBase.model_fields)
+
+        with pytest.raises(ValueError, match="grupo fora do catálogo"):
+            build_llm1_schema("grupo_inexistente")

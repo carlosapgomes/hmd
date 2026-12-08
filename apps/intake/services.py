@@ -593,7 +593,8 @@ def confirm_case_procedure_review(
     case: Case,
     user: User,
     role: str | None,
-    procedure_type: str,
+    declared_group: str = "",
+    procedure_type: str = "",
     review_acknowledged: object,
     review_justification: object,
     review_event_id: object,
@@ -626,12 +627,21 @@ def confirm_case_procedure_review(
     """
     _validate_review_acknowledgment(review_acknowledged)
     justification = _validate_review_justification(review_justification)
-    if not isinstance(procedure_type, str) or not procedure_type:
-        raise ValueError("Informe um único tipo de procedimento do relatório.")
-    try:
-        get_procedure_profile(procedure_type)
-    except KeyError as exc:
-        raise ValueError(str(exc)) from None
+    use_group_flow = bool(declared_group) or not procedure_type
+    if use_group_flow:
+        if not isinstance(declared_group, str) or not declared_group:
+            raise ValueError("Selecione um grupo válido do catálogo.")
+        try:
+            get_procedure_group(declared_group)
+        except KeyError as exc:
+            raise ValueError(str(exc)) from None
+    else:
+        if not isinstance(procedure_type, str) or not procedure_type:
+            raise ValueError("Informe um único tipo de procedimento do relatório.")
+        try:
+            get_procedure_profile(procedure_type)
+        except KeyError as exc:
+            raise ValueError(str(exc)) from None
     if isinstance(review_event_id, int) and not isinstance(review_event_id, bool):
         review_pk = review_event_id
     elif isinstance(review_event_id, str):
@@ -695,6 +705,7 @@ def confirm_case_procedure_review(
                     "Fonte, texto anonimizado ou mapa mudou desde a revisão; "
                     "reabra o caso ou fale com o suporte."
                 )
+        previous_declared_group = locked.declared_group
         previous_declared = list(get_declared_procedure_types(locked))
         lock = claim_case_lock(locked, user=user, context=REVIEW_LOCK_CONTEXT, role=REVIEW_ROLE)
         locked.refresh_from_db()
@@ -705,18 +716,45 @@ def confirm_case_procedure_review(
         locked.save(
             update_fields=["structured_data", "summary_text", "policy_result", "suggested_action"]
         )
-        CaseProcedure.objects.filter(case=locked).update(detection_status=DetectionStatus.PENDING)
-        set_declared_procedures(locked, (procedure_type,), user=user, role=REVIEW_ROLE)
-        locked.manual_review_required = False
-        locked.manual_review_reason = ""
-        locked.save(update_fields=["manual_review_required", "manual_review_reason"])
-        confirmation = CaseEvent.objects.create(
-            case=locked,
-            event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
-            actor_type=ActorType.USER,
-            actor=user,
-            actor_role=REVIEW_ROLE,
-            payload={
+        if use_group_flow:
+            CaseProcedure.objects.filter(case=locked).update(
+                detection_status=DetectionStatus.PENDING,
+                declared_by_nir=False,
+            )
+            locked.declared_group = declared_group
+            locked.manual_review_required = False
+            locked.manual_review_reason = ""
+            locked.save(
+                update_fields=["declared_group", "manual_review_required", "manual_review_reason"]
+            )
+            CaseEvent.objects.create(
+                case=locked,
+                event_type=CaseEventType.CASE_PROCEDURES_DECLARED,
+                actor_type=ActorType.USER,
+                actor=user,
+                actor_role=REVIEW_ROLE,
+                payload={"declared_group": declared_group},
+            )
+            confirmation_payload: dict[str, object] = {
+                "version": PROCEDURE_REVIEW_VERSION,
+                "review_event_id": review.pk,
+                "previous_declared_group": previous_declared_group,
+                "confirmed_group": declared_group,
+                "selection_changed": previous_declared_group != declared_group,
+                "justification": justification,
+                "source_fingerprint": source_current,
+                "anonymized_text_digest": anonymized_current,
+                "pseudonym_map_digest": map_current,
+            }
+        else:
+            CaseProcedure.objects.filter(case=locked).update(
+                detection_status=DetectionStatus.PENDING
+            )
+            set_declared_procedures(locked, (procedure_type,), user=user, role=REVIEW_ROLE)
+            locked.manual_review_required = False
+            locked.manual_review_reason = ""
+            locked.save(update_fields=["manual_review_required", "manual_review_reason"])
+            confirmation_payload = {
                 "version": PROCEDURE_REVIEW_VERSION,
                 "review_event_id": review.pk,
                 "previous_declared_procedures": previous_declared,
@@ -726,7 +764,14 @@ def confirm_case_procedure_review(
                 "source_fingerprint": source_current,
                 "anonymized_text_digest": anonymized_current,
                 "pseudonym_map_digest": map_current,
-            },
+            }
+        confirmation = CaseEvent.objects.create(
+            case=locked,
+            event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
+            actor_type=ActorType.USER,
+            actor=user,
+            actor_role=REVIEW_ROLE,
+            payload=confirmation_payload,
         )
         locked.reprocess_after_procedure_review(
             user=user, role=REVIEW_ROLE, confirmation_event_id=confirmation.pk

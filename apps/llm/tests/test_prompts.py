@@ -29,7 +29,7 @@ from django.apps import apps as django_apps
 from django.core.management import call_command
 from django.db import IntegrityError
 
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import PROCEDURE_PROFILES, UNCATALOGED_PROCEDURE_TYPE
 from apps.llm.models import ActivePromptNotFoundError, PromptTemplate
 from apps.llm.prompts_seed import (
     ATTACHMENT_VERIFICATION,
@@ -39,11 +39,14 @@ from apps.llm.prompts_seed import (
 )
 from apps.llm.services import build_case_prompts, prompt_usage
 
-# 14 tipos do catálogo (ordem canônica já é a do registro).
-CATALOG_TYPES: tuple[str, ...] = tuple(p.procedure_type for p in PROCEDURE_PROFILES)
+# 14 tipos do catálogo + nao_catalogado (ordem canônica já é a do registro).
+CATALOG_TYPES: tuple[str, ...] = (
+    *(p.procedure_type for p in PROCEDURE_PROFILES),
+    UNCATALOGED_PROCEDURE_TYPE,
+)
 
-# 31 nomes canônicos do seed: 2 systems neutros + 28 users (14 tipos × 2
-# estágios) + o ``ATTACHMENT_VERIFICATION`` (31º — verificação de anexos, fora
+# 33 nomes canônicos do seed: 2 systems neutros + 30 users (15 tipos × 2
+# estágios) + o ``ATTACHMENT_VERIFICATION`` (33º — verificação de anexos, fora
 # do mecanismo por-perfil; change attachment-processing-ocr, R3).
 EXPECTED_SEED_NAMES: set[str] = (
     {system_prompt_name(stage) for stage in ("llm1", "llm2")}
@@ -127,12 +130,12 @@ def test_seed_count_29() -> None:
     """R2: o seed cria os 31 templates (2 system + 28 user + 1 verificação),
     todos ativos."""
     _run_seed()
-    assert PromptTemplate.objects.count() == len(EXPECTED_SEED_NAMES) == 31
+    assert PromptTemplate.objects.count() == len(EXPECTED_SEED_NAMES) == 33
     registered = set(PromptTemplate.objects.values_list("name", flat=True))
     assert registered == EXPECTED_SEED_NAMES
-    assert PromptTemplate.objects.filter(is_active=True).count() == 31
-    # Conteúdo versionado presente para todos os 31 nomes (nunca vazio).
-    assert len(PROMPT_SEED_CONTENTS) == 31
+    assert PromptTemplate.objects.filter(is_active=True).count() == 33
+    # Conteúdo versionado presente para todos os 33 nomes (nunca vazio).
+    assert len(PROMPT_SEED_CONTENTS) == 33
     for name in EXPECTED_SEED_NAMES:
         assert PROMPT_SEED_CONTENTS[name].strip()
 
@@ -142,7 +145,7 @@ def test_seed_idempotent() -> None:
     """R2: reexecutar não duplica nem cria versões extras."""
     _run_seed()
     _run_seed()
-    assert PromptTemplate.objects.count() == 31
+    assert PromptTemplate.objects.count() == 33
     for name in EXPECTED_SEED_NAMES:
         rows = list(PromptTemplate.objects.filter(name=name).order_by("version"))
         assert len(rows) == 1, name
@@ -158,7 +161,7 @@ def test_seed_preserves_edits() -> None:
     edited.content = "conteúdo personalizado (edição manual)"
     edited.save()
     _run_seed()
-    assert PromptTemplate.objects.count() == 31
+    assert PromptTemplate.objects.count() == 33
     after = PromptTemplate.get_active_prompt("llm1.system")
     assert after.pk == edited.pk
     assert after.version == 1
@@ -181,7 +184,7 @@ def test_seed_prompts_idempotent_with_verification() -> None:
     for state in ("match", "mismatch", "unknown"):
         assert state in content
     _run_seed()
-    assert PromptTemplate.objects.count() == 31
+    assert PromptTemplate.objects.count() == 33
     assert PromptTemplate.objects.filter(name=ATTACHMENT_VERIFICATION).count() == 1
     after = PromptTemplate.get_active_prompt(ATTACHMENT_VERIFICATION)
     assert after.pk == verification.pk
@@ -364,7 +367,7 @@ def test_migration_0002_upgrades_populated_db_preserving_history_and_attachment(
     activate_fn = _get_migration_fn()
 
     llm_pipeline_names = [name for name in PROMPT_SEED_CONTENTS if name != ATTACHMENT_VERIFICATION]
-    assert len(llm_pipeline_names) == 30
+    assert len(llm_pipeline_names) == 32
 
     for name in llm_pipeline_names:
         PromptTemplate.objects.create(
@@ -383,7 +386,7 @@ def test_migration_0002_upgrades_populated_db_preserving_history_and_attachment(
 
     activate_fn(django_apps, None)
 
-    assert PromptTemplate.objects.filter(is_active=True).count() == 31
+    assert PromptTemplate.objects.filter(is_active=True).count() == 33
     for name in llm_pipeline_names:
         versions = list(PromptTemplate.objects.filter(name=name).order_by("version"))
         assert [v.version for v in versions] == [1, 2], name
@@ -410,8 +413,8 @@ def test_migration_0002_noop_on_empty_db_then_seed_creates_v1() -> None:
     assert PromptTemplate.objects.count() == 0
 
     _run_seed()
-    assert PromptTemplate.objects.count() == 31
-    assert PromptTemplate.objects.filter(is_active=True).count() == 31
+    assert PromptTemplate.objects.count() == 33
+    assert PromptTemplate.objects.filter(is_active=True).count() == 33
     for name in PROMPT_SEED_CONTENTS:
         active = PromptTemplate.get_active_prompt(name)
         assert active.version == 1
@@ -441,3 +444,20 @@ def test_migration_0002_is_idempotent() -> None:
     activate_fn(django_apps, None)
     assert PromptTemplate.objects.filter(name="llm1.system").count() == 2
     assert PromptTemplate.get_active_prompt("llm1.system").version == 2
+
+
+@pytest.mark.django_db
+def test_prompts_support_nao_catalogado_and_group_instructions() -> None:
+    """R3 (slice 005): prompts suportam nao_catalogado, art_perif e sem_recomendacao."""
+    _run_seed()
+
+    llm1_messages = build_case_prompts("llm1", ["nao_catalogado"])
+    assert len(llm1_messages) == 2
+    assert "nao_catalogado" in llm1_messages[1]["content"]
+    assert "procedimento_nao_catalogado_nome" in llm1_messages[0]["content"]
+    assert "art_perif" in llm1_messages[0]["content"]
+
+    llm2_messages = build_case_prompts("llm2", ["nao_catalogado"])
+    assert len(llm2_messages) == 2
+    assert "sem_recomendacao" in llm2_messages[0]["content"]
+    assert "nao_catalogado" in llm2_messages[1]["content"]

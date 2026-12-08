@@ -596,3 +596,100 @@ def test_build_structured_view_sorts_and_filters_exames_realizados_without_mutat
     assert len(structured_data["exames_realizados"]) == 6
     assert structured_data["exames_realizados"][0]["exam_datetime_iso"] == "2026-11-10"
     assert structured_data["exames_realizados"][1]["result_value"] == "Não realizado"
+
+
+@pytest.mark.django_db
+def test_llm2_preserves_sem_recomendacao_for_uncataloged(
+    owner_user: User,
+) -> None:
+    """R2 (slice 005): policy sem_recomendacao prevalece no LLM2 e no agregado."""
+    case = Case.objects.create(
+        created_by=owner_user,
+        declared_group="radiointervencao",
+        anonymized_text=_ANONYMIZED_TEXT,
+        pseudonym_map=_PSEUDONYMS,
+        structured_data={
+            **_STRUCTURED_DATA,
+            "pedido": {
+                "procedimentos_solicitados": ["nao_catalogado"],
+                "procedimento_nao_catalogado_nome": "Biópsia hepática",
+                "evidence_spans": [
+                    {
+                        "field_path": "pedido.procedimentos_solicitados",
+                        "excerpt": "Solicitada biópsia hepática.",
+                    }
+                ],
+            },
+        },
+        policy_result={
+            "nao_catalogado": {
+                "procedure_type": "nao_catalogado",
+                "section_id": "",
+                "recommendation": "sem_recomendacao",
+                "refusal_reasons": [],
+                "criteria": [
+                    {
+                        "criterion": "anticoagulante",
+                        "status": "alerta",
+                        "severity": "informativo",
+                        "reason": "Marevan em uso — suspender 7 dias antes.",
+                    }
+                ],
+            }
+        },
+    )
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Biópsia hepática",
+        declared_by_nir=True,
+    )
+
+    llm_payload = json.dumps(
+        {
+            "summary_text": "Paciente <PESSOA_1> encaminhado para biópsia hepática.",
+            "procedures": [
+                {
+                    "procedure_type": "nao_catalogado",
+                    "suggestion": "aceitar",
+                    "motivos": ["Sem critérios específicos no catálogo."],
+                    "evidence_spans": [],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    class _FakeClient:
+        def complete(
+            self,
+            model: str,
+            messages: Sequence[dict[str, str]],
+            *,
+            json_schema: dict[str, Any] | None = None,
+        ) -> str:
+            return llm_payload
+
+    with override_settings(LLM_CLIENT_FACTORY=lambda: _FakeClient()):
+        result = run_llm2_summarization(case)
+
+    case.refresh_from_db()
+    assert isinstance(result, Llm2SummarizationResult)
+    assert result.suggestions == {"nao_catalogado": "sem_recomendacao"}
+    assert result.aggregate == "sem_recomendacao"
+    assert case.suggested_action["procedures"]["nao_catalogado"]["suggestion"] == "sem_recomendacao"
+    assert case.suggested_action["aggregate"]["suggestion"] == "sem_recomendacao"
+
+
+@pytest.mark.django_db
+def test_llm2_schema_accepts_sem_recomendacao() -> None:
+    """R2 (slice 005): Llm2ProcedureRecommendation aceita suggestion='sem_recomendacao'."""
+    from apps.pipeline.schemas.llm2 import Llm2ProcedureRecommendation
+
+    item = Llm2ProcedureRecommendation(
+        procedure_type="nao_catalogado",
+        suggestion="sem_recomendacao",
+        motivos=[],
+        evidence_spans=[],
+    )
+    assert item.suggestion == "sem_recomendacao"

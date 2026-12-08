@@ -19,7 +19,11 @@ JSON estrito, idioma pt-BR, evidence obrigatória, nunca inventar, tokens
 
 from __future__ import annotations
 
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES, get_procedure_profile
+from apps.cases.procedure_catalog import (
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    get_procedure_profile,
+)
 from apps.llm.models import SYSTEM_NAME_SUFFIX, USER_NAME_PREFIX, USER_NAME_SUFFIX
 
 # Estágios do pipeline (design D3): llm1 = extração; llm2 = sumarização.
@@ -71,7 +75,13 @@ _LLM1_SYSTEM_PROMPT = (
     'de exame (ex.: "Sem Exame", "não realizado", "não consta", "ausente", '
     '"sem laudo").\n'
     "- Você apenas extrai evidência: não avalie critérios de aceite/recusa nem "
-    "aplique limiares clínicos."
+    "aplique limiares clínicos.\n"
+    "- Classificação de procedimentos: liste todos os procedimentos "
+    "solicitados no pedido quando houver mais de um; enquadre qualquer "
+    "arteriografia diagnóstica não-cerebral (ex.: renal, mesentérica, "
+    "aórtica, de membros) em art_perif; use nao_catalogado com "
+    "procedimento_nao_catalogado_nome apenas quando o pedido não corresponder "
+    "a nenhum dos 14 procedimentos catalogados."
 )
 
 _LLM2_SYSTEM_PROMPT = (
@@ -89,7 +99,9 @@ _LLM2_SYSTEM_PROMPT = (
     "- Produza exatamente um item por procedimento da lista fornecida: não "
     "omita, não duplique e não adicione procedimento.\n"
     "- A política fornecida é determinística e prevalece: onde ela recomenda "
-    "recusar, a sugestão deve ser recusar com os motivos da política; não "
+    "recusar, a sugestão deve ser recusar com os motivos da política; onde "
+    "retornar sem_recomendacao (ex.: nao_catalogado), a sugestão deve ser "
+    "sem_recomendacao, sem inventar critérios nem recomendar aceitar; não "
     "reavalie limiares nem suavize a recomendação.\n"
     "- Não invente razões, motivos, dados ou casos anteriores; use apenas o "
     "que foi fornecido ao final da mensagem.\n"
@@ -147,6 +159,10 @@ _TYPE_CONTEXT: dict[str, str] = {
     "angio_coronariana": "Tratamento de estenoses ou oclusões arteriais (coronárias).",
     "dren_biliar": "Alívio de obstrução biliar extra-hepática.",
     "nefrostomia": "Alívio de obstrução ureteral.",
+    "nao_catalogado": (
+        "Procedimento fora do catálogo fechado de 14 procedimentos — registrar o "
+        "nome do exame em procedimento_nao_catalogado_nome."
+    ),
 }
 
 # ── Instruções por estágio (cauda de cada user por tipo) ────────────────────
@@ -175,15 +191,17 @@ _LLM1_USER_INSTRUCTIONS = (
 _LLM2_USER_INSTRUCTIONS = (
     "Instruções para este procedimento:\n"
     "- No JSON de resposta, produza exatamente o item deste procedimento "
-    "(sugestão aceitar/recusar, motivos e resumo do raciocínio), baseado "
-    "APENAS nos dados fornecidos ao final desta mensagem (visão estruturada, "
-    "política determinística por procedimento e casos anteriores).\n"
+    "(sugestão aceitar, recusar ou sem_recomendacao, motivos e resumo do "
+    "raciocínio), baseado APENAS nos dados fornecidos ao final desta mensagem "
+    "(visão estruturada, política determinística por procedimento e casos "
+    "anteriores).\n"
     "- No summary_text, liste os exames de exames_realizados com data em "
     "DD/MM/AAAA (ou DD/MM/AAAA HH:MM), ordenados dos mais recentes para os "
     'mais antigos conforme fornecidos, sinalizando "sem data informada" '
     "quando não houver data no laudo e sem omitir datas disponíveis.\n"
     "- A política fornecida prevalece: onde ela recomenda recusar, reproduza a "
-    "recusa com os motivos da política; não suavize nem reavalie limiares.\n"
+    "recusa com os motivos da política; onde retornar sem_recomendacao, "
+    "mantenha sem_recomendacao; não suavize nem reavalie limiares.\n"
     "- Nunca invente motivos, exames, valores ou casos anteriores; informação "
     "não fornecida fica ausente ou nao_informado.\n"
     "- Pessoas e dados identificadores aparecem como tokens (ex.: <PESSOA_1>); "
@@ -265,11 +283,13 @@ _ATTACHMENT_VERIFICATION_PROMPT = (
 )
 
 
-# Registro canônico (nome → conteúdo) dos 31 prompts seedados.
+# Registro canônico (nome → conteúdo) dos 33 prompts seedados.
 PROMPT_SEED_CONTENTS: dict[str, str] = {}
 for stage in STAGES:
     PROMPT_SEED_CONTENTS[system_prompt_name(stage)] = _SYSTEM_PROMPT_CONTENTS[stage]
     for profile in PROCEDURE_PROFILES:  # ordem canônica do catálogo
         name = user_prompt_name(profile.procedure_type, stage)
         PROMPT_SEED_CONTENTS[name] = _build_user_prompt(profile.procedure_type, stage)
+    uncataloged_name = user_prompt_name(UNCATALOGED_PROCEDURE_TYPE, stage)
+    PROMPT_SEED_CONTENTS[uncataloged_name] = _build_user_prompt(UNCATALOGED_PROCEDURE_TYPE, stage)
 PROMPT_SEED_CONTENTS[ATTACHMENT_VERIFICATION] = _ATTACHMENT_VERIFICATION_PROMPT

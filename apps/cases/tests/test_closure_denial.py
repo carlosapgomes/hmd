@@ -206,3 +206,61 @@ def test_denial_reply_no_rows_rejected(nir_user: User, doctor_user: User) -> Non
         event_type=case_status_event_type(CaseStatus.FINAL_REPLY_POSTED)
     ).exists()
     assert _user_messages(case) == []
+
+
+@pytest.mark.django_db
+def test_denial_items_supports_uncataloged_and_historical_codes(
+    nir_user: User,
+    doctor_user: User,
+) -> None:
+    """R5 (slice 005): _denial_items e post_doctor_denial_reply usam safe_procedure_label."""
+    from apps.cases.closure import _denial_items
+
+    case = Case.objects.create(created_by=nir_user, declared_group="radiointervencao")
+    row_custom = CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Biópsia hepática",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.DENIED,
+        doctor_reason="plaquetas baixas",
+    )
+    row_default = CaseProcedure(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.DENIED,
+        doctor_reason="sem indicação",
+    )
+    row_historical = CaseProcedure(
+        case=case,
+        procedure_type="codigo_legado_x",
+        custom_label="",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.DENIED,
+        doctor_reason="motivo histórico",
+    )
+
+    items_text = _denial_items([row_custom, row_default, row_historical])
+    assert "- Biópsia hepática: plaquetas baixas" in items_text
+    assert "- Procedimento não catalogado: sem indicação" in items_text
+    assert "- codigo_legado_x: motivo histórico" in items_text
+
+    # Fluxo completo de post_doctor_denial_reply com nao_catalogado
+    _drive_to_awaiting_doctor(case)
+    row_custom.doctor_disposition = DoctorDisposition.PENDING
+    row_custom.doctor_reason = ""
+    row_custom.save()
+    record_doctor_procedure_decisions(
+        case,
+        {"nao_catalogado": ("denied", "risco hemorrágico")},
+        user=doctor_user,
+        role=DOCTOR_ROLE,
+    )
+    case.refresh_from_db()
+    post_doctor_denial_reply(case, user=doctor_user, role=DOCTOR_ROLE)
+
+    messages = _user_messages(case)
+    assert len(messages) == 1
+    assert "- Biópsia hepática: risco hemorrágico" in messages[0].body

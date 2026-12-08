@@ -353,6 +353,11 @@ def _final_suggestions(
                 "suggestion": "recusar",
                 "motivos": list(motivos) if isinstance(motivos, list) else [],
             }
+        elif policy.get("recommendation") == "sem_recomendacao":
+            final[procedure_type] = {
+                "suggestion": "sem_recomendacao",
+                "motivos": [],
+            }
         else:
             final[procedure_type] = {
                 "suggestion": item.suggestion,
@@ -362,15 +367,20 @@ def _final_suggestions(
 
 
 def _aggregate(final_suggestions: dict[str, dict[str, object]]) -> dict[str, object]:
-    """Agregado do caso (consultivo): qualquer recusa ⇒ recusa com motivos somados."""
+    """Agregado do caso (consultivo): qualquer recusa ⇒ recusa; senão sem_recomendacao se houver."""
     refused_reasons: list[str] = []
+    has_sem_recomendacao = False
     for entry in final_suggestions.values():
         if entry["suggestion"] == "recusar":
             motivos = entry["motivos"]
             if isinstance(motivos, list):
                 refused_reasons.extend(str(reason) for reason in motivos)
+        elif entry["suggestion"] == "sem_recomendacao":
+            has_sem_recomendacao = True
     if refused_reasons:
         return {"suggestion": "recusar", "motivos": refused_reasons}
+    if has_sem_recomendacao:
+        return {"suggestion": "sem_recomendacao", "motivos": []}
     return {"suggestion": "aceitar", "motivos": []}
 
 

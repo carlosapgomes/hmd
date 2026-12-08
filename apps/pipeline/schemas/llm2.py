@@ -21,7 +21,7 @@ from apps.pipeline.schemas.base import (
 
 MAX_SUMMARY_TEXT_LENGTH = 4000
 
-Llm2Suggestion = Literal["aceitar", "recusar"]
+Llm2Suggestion = Literal["aceitar", "recusar", "sem_recomendacao"]
 
 
 class Llm2ProcedureRecommendation(StrictModel):

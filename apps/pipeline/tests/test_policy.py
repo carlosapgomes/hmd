@@ -776,3 +776,48 @@ def test_wrapper_requires_declared_procedures(owner_user: Any) -> None:
 
     with pytest.raises(ValueError, match="sem procedimentos declarados"):
         evaluate_case_policies(case, user=None, role="system")
+
+
+def test_uncataloged_returns_sem_recomendacao_with_general_alerts() -> None:
+    """R1 (slice 005): nao_catalogado retorna sem_recomendacao e preserva alertas gerais."""
+    artifact = _artifact(
+        exames={"platelets": _lab_entry(40_000), "inr": _lab_entry(2.5)},
+        medicacoes=[_med("Marevan 5mg")],
+    )
+
+    result = evaluate_preop_policy(artifact, "nao_catalogado")
+
+    assert result.procedure_type == "nao_catalogado"
+    assert result.section_id == ""
+    assert result.recommendation == "sem_recomendacao"
+    assert result.refusal_reasons == ()
+    assert _alert_rows(result, "anticoagulante")
+    assert _row(result, "jejum").status == "alerta"
+    assert _row(result, "anestesico").status == "alerta"
+    assert not [row for row in result.criteria if row.severity == "recusa"]
+
+
+def test_uncataloged_never_recommends_accept_even_without_alerts() -> None:
+    """R1 (slice 005): nao_catalogado nunca retorna recomenda_aceitar."""
+    artifact = _artifact()
+
+    result = evaluate_preop_policy(artifact, "nao_catalogado")
+
+    assert result.recommendation == "sem_recomendacao"
+
+
+@pytest.mark.django_db
+def test_wrapper_persists_sem_recomendacao_for_uncataloged(owner_user: Any) -> None:
+    """R1 (slice 005): evaluate_case_policies persiste sem_recomendacao para nao_catalogado."""
+    artifact = _artifact(medicacoes=[_med("Xarelto 20mg")])
+    case = _declare_case_with_artifact(owner_user, ["nao_catalogado"], artifact)
+
+    result = evaluate_case_policies(case, user=None, role="system")
+
+    case.refresh_from_db()
+    assert case.policy_result["nao_catalogado"]["recommendation"] == "sem_recomendacao"
+    assert result["nao_catalogado"]["section_id"] == ""
+    assert any(
+        c["criterion"] == "anticoagulante" and c["status"] == "alerta"
+        for c in result["nao_catalogado"]["criteria"]
+    )

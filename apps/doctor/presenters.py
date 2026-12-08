@@ -62,6 +62,7 @@ from apps.cases.procedure_catalog import (
     PROCEDURE_PROFILES,
     UNCATALOGED_PROCEDURE_TYPE,
     VALID_DOCTOR_SUBTYPES,
+    get_procedure_group,
     safe_procedure_label,
 )
 from apps.cases.procedure_review import build_doctor_confirmation_notice
@@ -140,6 +141,16 @@ def _lines_as_strs(lines: list[object]) -> list[str]:
 
 def _procedure_label(procedure_type: str, custom_label: str = "") -> str:
     return safe_procedure_label(procedure_type, custom_label)
+
+
+def _declared_group_label(declared_group: str) -> str:
+    """Rótulo legível do grupo informado pelo NIR (vazio em casos históricos)."""
+    if not declared_group:
+        return ""
+    try:
+        return get_procedure_group(declared_group).label
+    except KeyError:
+        return declared_group
 
 
 def _specialties_label_map(procedure_types: list[str] | tuple[str, ...]) -> dict[str, str]:
@@ -616,6 +627,8 @@ def build_case_detail_context(case: Case) -> dict[str, object]:
         "status_label": case.get_status_display(),
         "can_decide": case.status == CaseStatus.AWAITING_DOCTOR,
         "identification": identification,
+        "declared_group": case.declared_group,
+        "declared_group_label": _declared_group_label(case.declared_group),
         "declared": declared,
         "summary_text": summary_text,
         "summary_lines": summary_lines,

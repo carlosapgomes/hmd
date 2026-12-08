@@ -8,7 +8,7 @@ Confirmar, negar e reabrir o agendamento de casos aceitos pelo médico nas duas 
 
 ### Requirement: Fila do agendador completa
 
-O sistema SHALL exibir ao papel ativo `scheduler`/`admin` as abas `Pendentes` (`SCHEDULER_REQUESTED`/`AWAITING_SCHEDULING`) e `Processados Hoje` — decisões de agendamento (confirmação ou negação) registradas no dia corrente **por qualquer agendador (equipe), independentemente do status atual do caso e de quem processou**. Pendentes permanecem ordenadas por `days_on_screen` desc nulls-last e FIFO; Processados Hoje SHALL ser ordenada pela data/hora da decisão de agendamento, mais recente primeiro, paginada, sem filtro de unidade e exibindo o decisor (nome legível) no card. Pendentes terá filtro server-side opcional por tipo de procedimento, busca client-side e cards 8/12 + tempo/ação 4/12 em desktop, com espera única, decisões médicas por procedimento e ações de reserva. Guards, partial a cada 20 s, contadores, unidade exibida quando definida e apresentação da aba processada são preservados; uid nunca é exibido. Casos decididos em dias anteriores NÃO aparecem nas abas — a consulta de casos antigos é atendida pelo «Histórico do agendador».
+O sistema SHALL exibir ao papel ativo `scheduler`/`admin` as abas `Pendentes` (`SCHEDULER_REQUESTED`/`AWAITING_SCHEDULING`) e `Processados Hoje` ordenadas e paginadas conforme regra vigente. Pendentes SHALL oferecer filtros server-side opcionais combináveis por AND para **grupo de entrada** (`group`, 7 grupos) e **tipo de procedimento** (`procedure_type`, 14 catalogados + `nao_catalogado`), ignorando valores inválidos sem erro. Cards e exibição de procedimentos SHALL suportar `nao_catalogado` (`custom_label`) e códigos históricos sem falha.
 
 #### Scenario: Agendador vê a fila completa
 
@@ -135,6 +135,19 @@ O sistema SHALL exibir ao papel ativo `scheduler`/`admin` as abas `Pendentes` (`
 - **GIVEN** um card com múltiplos procedimentos, decisões e ação
 - **WHEN** a fila é exibida em viewport de 390 px
 - **THEN** as regiões empilham, badges quebram linha, a ação permanece acessível com alvo mínimo de 44 px e não há overflow horizontal
+
+#### Scenario: Filtro combinado por grupo e procedimento na fila pendente
+
+- **GIVEN** casos pendentes no grupo `cardiologia` (`cat_cardiaco` e `angio_coronariana`) e no grupo `radiointervencao` (`nao_catalogado`)
+- **WHEN** o agendador filtra por `group=cardiologia` e depois refina com `procedure_type=cat_cardiaco`
+- **THEN** apenas os casos compatíveis são listados em página cheia e partial
+
+#### Scenario: Card exibe procedimento não catalogado com custom_label
+
+- **GIVEN** um caso aprovado pelo médico com `nao_catalogado` e `custom_label="Biópsia hepática"`
+- **WHEN** o agendador acessa a fila pendente
+- **THEN** o card exibe o rótulo do procedimento sem erro de catálogo
+
 ### Requirement: Confirmação de agendamento com unidade e resposta final
 
 O sistema SHALL confirmar o agendamento de um caso em `SCHEDULER_REQUESTED` ou `AWAITING_SCHEDULING` registrando unidade (1 ou 2), data/hora e local, encadeando as transições até `FINAL_REPLY_POSTED` no mesmo atomic (na origem `AWAITING_SCHEDULING` a transição de entrada de fila não é re-disparada) e postando na thread do caso a resposta final ao NIR: para unidade 1, o texto padrão com local e data/hora; para unidade 2, o texto de recusa com encaminhamento à unidade 2 configurada/Secretaria ("Recusar o relatório — caso agendado na {label da unidade 2 configurada}, que comunicará a Secretaria"; com os defaults de ambiente: "Recusar o relatório — caso agendado na Unidade 2, que comunicará a Secretaria"). Em ambas as unidades, a resposta final SHALL encerrar com a linha do médico responsável pela decisão do caso: `Médico responsável: {nome do médico decisor}` seguido do registro de conselho formatado quando existir (`Médico responsável: {nome} — {conselho} {número}`; ex.: `CRM 12345`); sem registro preenchido, apenas o nome; sem médico decisor registrado, a linha é omitida. Data/hora no passado é rejeitada. A abertura da página de confirmação reserva o caso (contexto próprio do agendador) e a submissão exige reserva vigente (token de lock), liberando-a ao concluir com sucesso.
@@ -169,7 +182,6 @@ O sistema SHALL confirmar o agendamento de um caso em `SCHEDULER_REQUESTED` ou `
 - **WHEN** o agendador envia a confirmação
 - **THEN** o formulário é reexibido com mensagem de reserva expirada e nada é persistido
 
-
 ### Requirement: Negação de agendamento com motivo obrigatório
 
 O sistema SHALL permitir negar o agendamento de um caso pronto (`SCHEDULER_REQUESTED` ou `AWAITING_SCHEDULING`), exigindo motivo não vazio, encadeando as transições até `FINAL_REPLY_POSTED` no mesmo atomic e postando ao NIR a resposta final com o motivo informado.
@@ -185,7 +197,6 @@ O sistema SHALL permitir negar o agendamento de um caso pronto (`SCHEDULER_REQUE
 - **GIVEN** um caso em `SCHEDULER_REQUESTED`
 - **WHEN** o agendador nega com motivo em branco
 - **THEN** o formulário rejeita com erro de validação e nada é persistido
-
 
 ### Requirement: Intercorrência pós-agendamento apenas na unidade 1
 
@@ -209,10 +220,9 @@ O sistema SHALL permitir desmarcar, por intercorrência, um caso confirmado na u
 - **WHEN** o agendador confirma novo agendamento na unidade 1
 - **THEN** o caso chega a `FINAL_REPLY_POSTED` com os novos dados e nova resposta final ao NIR
 
-
 ### Requirement: Visão do agendador limitada ao necessário
 
-O detalhe do caso para o agendador SHALL exibir identificação do paciente (nome, nascimento, ocorrência), sumário clínico completo re-identificado apenas na renderização, procedimentos com decisões médicas e motivos, dados de agendamento, thread e trilha compartilhada ao final em card collapsible fechado por padrão, com rótulos, badges, ator/papel/data. Não SHALL exibir estrutura extraída, alertas da policy ou sugestão. Título e breadcrumb SHALL usar referência humana (nº ou `uid <8 chars>`), sem uid completo visível. PDF ORIGINAL e texto extraído continuam disponíveis apenas após decisão de agendamento em estado pós-decisão, para qualquer agendador da equipe, por documento ordenado, nos cards padronizados. EXCEÇÃO: relatórios e anexos de reapresentações efetivamente vinculadas SHALL ser acessíveis em seção separada enquanto o original aguarda agendamento e posteriormente no detalhe autorizado, inclusive Histórico do Agendador de canônico CLEANED retido, sem exigir decisão de agendamento do incoming; essa exceção não abre PDF original nem documentos de outro caso não vinculado.
+O detalhe do caso para o agendador SHALL exibir identificação do paciente, sumário clínico completo re-identificado, grupo declarado (quando presente), procedimentos com decisões médicas e motivos (incluindo `custom_label` de `nao_catalogado`), dados de agendamento, thread e trilha compartilhada — sem estrutura extraída, alertas da policy ou sugestão. Regras de gate de PDF e exceção de reapresentação vinculada SHALL ser preservadas.
 
 #### Scenario: Agendador vê o diagnóstico resumido re-identificado
 - **GIVEN** sumário de múltiplas linhas com pseudônimos e mapa do caso
@@ -251,6 +261,12 @@ O detalhe do caso para o agendador SHALL exibir identificação do paciente (nom
 - **WHEN** agendador diferente abre detalhe
 - **THEN** cards de texto e PDF aparecem e o PDF original é servido normalmente
 
+#### Scenario: Agendador vê procedimento não catalogado e decisão médica no detalhe
+
+- **GIVEN** um caso aprovado com `nao_catalogado` (`custom_label="Drenagem de abscesso"`)
+- **WHEN** o agendador abre o detalhe
+- **THEN** vê o nome do procedimento, a decisão médica e o sumário re-identificado, sem ver alertas da policy ou sugestão
+
 ### Requirement: Contador e documentos de reapresentações no agendamento
 
 O card pendente e seu partial SHALL mostrar quantidade de reapresentações aplicadas e link para seção do detalhe. A seção SHALL separar cada envio com data, responsável, regulação, relatório e anexos disponíveis. Documentação recebida não SHALL substituir relatório aprovado nem reiniciar espera, suspender agenda ou exigir triagem de atualização clínica.
@@ -278,6 +294,7 @@ O card pendente e seu partial SHALL mostrar quantidade de reapresentações apli
 #### Scenario: Documentos removidos não são prometidos como disponíveis
 - **WHEN** dados de grupo foram minimizados ou purgados
 - **THEN** histórico não oferece abertura funcional de arquivos removidos e serve/viewer retornam 404
+
 ### Requirement: Rótulos de unidade configuráveis por ambiente
 
 O sistema SHALL exibir os nomes das unidades de agendamento a partir das variáveis de ambiente `HMD_UNIT_1_LABEL` e `HMD_UNIT_2_LABEL` (defaults "Unidade 1" e "Unidade 2"), com fonte única de resolução, em todos os pontos de exibição: choices do formulário de confirmação, resposta final ao NIR da unidade 2, painel, detail do caso e manual do usuário. O valor persistido de agendamento continua sendo o código da unidade (1 ou 2); labels não alteram validação, FSM ou dados históricos já gravados.
@@ -293,7 +310,6 @@ O sistema SHALL exibir os nomes das unidades de agendamento a partir das variáv
 - **GIVEN** as variáveis de ambiente de labels não definidas (ou vazias)
 - **WHEN** qualquer fluxo de agendamento é executado
 - **THEN** todas as exibições usam "Unidade 1"/"Unidade 2" e os textos permanecem idênticos aos atuais
-
 
 ### Requirement: Reserva de caso durante o agendamento
 
@@ -363,6 +379,7 @@ texto visível.
 - **GIVEN** usuário com papel ativo `nir`
 - **WHEN** acessa a página de histórico do agendador
 - **THEN** recebe HTTP 403
+
 ### Requirement: Badge de transporte nos cards da fila do agendador
 
 Os cards da fila do agendador (abas Pendentes e Processados Hoje) SHALL exibir um badge com o tipo de transporte do caso quando presente: `UTI Móvel` com ênfase visual de gravidade e `Ambulância Básica` em estilo neutro, com rótulos canônicos — mesma apresentação das demais filas (paridade de sinal entre papéis). Caso sem transporte extraído não exibe badge.

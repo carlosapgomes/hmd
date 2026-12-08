@@ -11,7 +11,7 @@ auditável, fechando o estágio entre a sumarização e o agendamento.
 
 ### Requirement: Fila médica operacional com filtro por estado e subtipo
 
-O sistema SHALL exibir ao papel ativo `doctor`/`admin` as abas `Pendentes` (`AWAITING_DOCTOR`) e `Decididos Hoje` — casos com decisão médica registrada no dia corrente **por qualquer médico (equipe/especialidade), independentemente do status atual do caso e de quem decidiu, respeitando o acesso por subtipo do médico que visualiza**. Pendentes permanecem ordenadas por `days_on_screen` desc nulls-last e FIFO, com filtro server-side único por subtipo e busca client-side por nome/ocorrência; Decididos Hoje SHALL ser ordenada pela data/hora da decisão, mais recente primeira, e exibir o decisor (nome legível) no card. Em desktop, cada card SHALL separar conteúdo (8/12) e tempo/ação (4/12). Pendentes exibem espera uma única vez e ações de reserva; decididos exibem disposição e data/hora por procedimento e «Ver detalhes», sem espera. Guards, paginação, partial a cada 20 s e contadores são preservados; uid nunca é exibido. Casos decididos em dias anteriores NÃO aparecem nas abas — paridade ats-web: o médico NÃO possui superfície de histórico própria (perda operacional aprovada pelo dono, registrada no design da change); o caso segue visível ao agendador e ao NIR pelas suas superfícies.
+O sistema SHALL exibir ao papel ativo `doctor`/`admin` as abas `Pendentes` (`AWAITING_DOCTOR`) e `Decididos Hoje` respeitando o roteamento M:N vigente entre procedimentos e especialidades (`ProcedureSpecialtyRouting`). Pendentes ordenam por `days_on_screen` desc nulls-last e FIFO com filtro server-side único por especialidade e busca client-side; Decididos Hoje ordena pela decisão mais recente com decisor visível. Lookups de exibição de procedimentos SHALL suportar `nao_catalogado` (`custom_label`) e códigos históricos sem falha.
 
 #### Scenario: Médico de subtipo filtra a fila
 
@@ -169,13 +169,27 @@ O sistema SHALL exibir ao papel ativo `doctor`/`admin` as abas `Pendentes` (`AWA
 - **WHEN** o médico acessa a aba decididos
 - **THEN** o caso não é listado — o alargamento para a equipe não afasta o predicado de acesso por subtipo
 
+#### Scenario: Médico vê caso conforme roteamento M:N vigente
+
+- **GIVEN** `angio_carotidas` vinculado a `neuro` e `angio` no roteamento M:N
+- **WHEN** médicos restritos a `neuro` e a `angio` acessam a fila pendente
+- **THEN** ambos visualizam o caso na fila; um médico restrito a `cardio` não o vê
+
+#### Scenario: Procedimento catch-all aparece na fila radio
+
+- **GIVEN** um caso resolvido como `nao_catalogado` sob `radiointervencao`
+- **WHEN** um médico com especialidade `radio` acessa a fila pendente
+- **THEN** o caso aparece na fila exibindo o nome extraído (`custom_label`) ou rótulo padrão sem erro
+
+#### Scenario: Generalista vê qualquer especialidade
+
+- **GIVEN** um médico sem especialidades atribuídas e casos de especialidades distintas
+- **WHEN** acessa a fila com o filtro `Todas`
+- **THEN** todos os casos são listados
+
 ### Requirement: Access control por subtipo no conjunto declarado
 
-O sistema SHALL restringir médico com subtipos atribuídos a decidir apenas
-casos cujo conjunto de procedimentos declarados inclua ao menos um tipo do seu
-subtipo; generalista (sem subtipo) e `admin` acessam qualquer caso. A checagem
-SHALL ser aplicada na abertura do detalhe e reforcada no envio da decisão —
-nunca apenas no template.
+O sistema SHALL restringir médico com especialidades atribuídas a acessar e decidir apenas casos cujo conjunto efetivo de procedimentos tenha ao menos um tipo roteado para suas especialidades no roteamento M:N vigente; generalista e `admin` acessam qualquer caso. A checagem SHALL ser aplicada na abertura do detalhe e no POST de decisão.
 
 #### Scenario: Médico de subtipo abre caso fora do seu subtipo
 
@@ -189,9 +203,15 @@ nunca apenas no template.
 - **WHEN** envia diretamente o POST de decisão do caso
 - **THEN** a submissão é rejeitada com HTTP 403 e nenhuma decisão é persistida
 
+#### Scenario: Médico abre caso fora de suas especialidades no roteamento M:N
+
+- **GIVEN** médico restrito a `cardio` e um caso cujo único procedimento está roteado apenas para `neuro`
+- **WHEN** tenta abrir o detalhe ou enviar o POST de decisão
+- **THEN** recebe HTTP 403 sem exposição de dados nem persistência
+
 ### Requirement: Presenter re-identificado sob papel autorizado
 
-O detalhe do caso SHALL apresentar, apenas para `doctor`/`admin`, os dados reais do paciente (identificação, número de ocorrência) e a demografia do caso — idade, sexo e raça/cor extraídas do cabeçalho padrão SESAB — e os artefatos do pipeline re-identificados: histórico e sumário, estrutura extraída, alertas da policy com a recomendação por procedimento e o resultado agregado, requisitos gerais acionáveis e o PDF original. A re-identificação SHALL ocorrer apenas na renderização para papel autorizado; nenhum artefato re-identificado é persistido nem enviado a qualquer LLM. A ordem dos cards SHALL seguir a leitura clínica: identificação, «Procedimentos do caso», sumário clínico e estrutura extraída (o quadro clínico) ANTES dos alertas consultivos e demais cards da automação. O detalhe exibe a trilha de eventos em card collapsible «Trilha de eventos» ao final da página — a mesma trilha do painel (paridade total de auditoria): cada evento com rótulo legível, badge por categoria, ator com papel em português e data/hora, card fechado por padrão. O card «Procedimentos do caso» exibe TODAS as rows — inclusive a detectada não-declarada que sobrevive ao bypass da divergência — com badges de origem (Declarado/Detectado na extração) e de detecção após a reconciliação. O `<title>`, o breadcrumb e os links de navegação entre detalhe e decisão SHALL usar a **referência humana** do caso — nº de ocorrência com fallback `uid <8 primeiros chars>` (padrão do painel) — e o uid completo NÃO aparece em texto visível nessas superfícies (permanece apenas como chave das URLs).
+O detalhe do caso para `doctor`/`admin` SHALL exibir dados re-identificados do paciente, o **grupo informado pelo NIR** (quando presente), os procedimentos identificados (com `custom_label` quando `nao_catalogado`), sumário, estrutura extraída, alertas consultivos e trilha de eventos. Quando a recomendação for `sem_recomendacao`, o card SHALL exibir o badge neutro `Sem recomendação` e os requisitos gerais informativos normalmente, sem inventar recomendação de aceite. A decisão médica (aprovar ou negar com motivo) segue o fluxo normal sem ações extras de reencaminhamento.
 
 #### Scenario: Médico vê o sumário re-identificado
 
@@ -252,6 +272,12 @@ O detalhe do caso SHALL apresentar, apenas para `doctor`/`admin`, os dados reais
 - **GIVEN** um caso em `AWAITING_DOCTOR` com nº de ocorrência
 - **WHEN** o médico abre o detalhe e a página de decisão
 - **THEN** `<title>`, breadcrumbs e o link do breadcrumb «Caso …» exibem o nº de ocorrência (`uid <8 chars>` quando o nº está ausente) e o uid completo não aparece em texto visível — apenas nos hrefs
+
+#### Scenario: Detalhe exibe grupo declarado e Sem recomendação para não catalogado
+
+- **GIVEN** um caso `nao_catalogado` no grupo `radiointervencao` com alerta informativo de anticoagulante e `sem_recomendacao`
+- **WHEN** o médico autorizado abre o detalhe
+- **THEN** vê o grupo `Radiointervenção`, o nome do exame extraído, o badge `Sem recomendação` e o alerta informativo de anticoagulante, podendo aprovar ou negar normalmente
 
 ### Requirement: Card de prior-case com motivo real
 

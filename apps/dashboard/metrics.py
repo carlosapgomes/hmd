@@ -51,7 +51,12 @@ from apps.cases.models import (
     DoctorDisposition,
     SchedulingUnit,
 )
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_GROUPS,
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    groups_for_procedure,
+)
 
 # Períodos aceitos pela view e resolvidos por ``_period_bounds`` (R1/R2).
 VALID_PERIODS: tuple[str, ...] = ("hoje", "7d", "30d", "tudo")
@@ -277,7 +282,58 @@ def compute_by_procedure_type(period: str) -> list[dict[str, Any]]:
                 "pending": counts["pending"] if counts else 0,
             }
         )
+    uncat_counts = counts_by_type.get(UNCATALOGED_PROCEDURE_TYPE)
+    rows.append(
+        {
+            "procedure_type": UNCATALOGED_PROCEDURE_TYPE,
+            "label": "Não catalogado / Outros",
+            "total": uncat_counts["total"] if uncat_counts else 0,
+            "approved": uncat_counts["approved"] if uncat_counts else 0,
+            "denied": uncat_counts["denied"] if uncat_counts else 0,
+            "pending": uncat_counts["pending"] if uncat_counts else 0,
+        }
+    )
     return rows
+
+
+_GROUP_SLUGS: frozenset[str] = frozenset(group.slug for group in PROCEDURE_GROUPS)
+
+
+def compute_by_group(period: str) -> list[dict[str, Any]]:
+    """Contagem de casos pelos 7 grupos SUREM no período (zero-PHI, D9).
+
+    Casos com ``declared_group`` preenchido contam no grupo declarado; casos
+    históricos (``declared_group == ""``) derivam o(s) grupo(s) dos
+    procedimentos declarados pelo NIR. Casos encerrados por reapresentação são
+    excluídos, espelhando ``compute_by_procedure_type``.
+    """
+    start, end = _period_bounds(period)
+    population = (
+        _window(start, end)
+        .exclude(events__event_type=CaseEventType.CASE_REAPPEARANCE_SUPERSEDED)
+        .prefetch_related("procedures")
+    )
+    counts: dict[str, int] = {group.slug: 0 for group in PROCEDURE_GROUPS}
+    for case in population:
+        if case.declared_group in _GROUP_SLUGS:
+            counts[case.declared_group] += 1
+            continue
+        derived: set[str] = set()
+        for row in case.procedures.all():
+            if not row.declared_by_nir:
+                continue
+            for group in groups_for_procedure(row.procedure_type):
+                derived.add(group.slug)
+        for slug in derived:
+            counts[slug] += 1
+    return [
+        {
+            "group": group.slug,
+            "label": group.label,
+            "total": counts[group.slug],
+        }
+        for group in PROCEDURE_GROUPS
+    ]
 
 
 def compute_by_unit(period: str) -> dict[str, int]:

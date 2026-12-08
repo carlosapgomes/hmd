@@ -59,6 +59,7 @@ from apps.cases.models import CaseStatus as _CaseStatus
 from apps.cases.models import DoctorDisposition as _DoctorDisposition
 from apps.cases.models import ReappearanceState as _ReappearanceState
 from apps.cases.models import ResolutionKind as _ResolutionKind
+from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE as _UNCATALOGED_PROCEDURE_TYPE
 from apps.cases.procedure_review import is_failed_reason as _is_failed_reason
 from apps.cases.procedure_review import is_gate_reason as _is_gate_reason
 from apps.cases.procedure_review import (
@@ -159,6 +160,8 @@ def effective_procedure_sets_equal(first: Iterable[str], second: Iterable[str]) 
     first_set = set(first)
     second_set = set(second)
     if not first_set or not second_set:
+        return False
+    if _UNCATALOGED_PROCEDURE_TYPE in first_set or _UNCATALOGED_PROCEDURE_TYPE in second_set:
         return False
     return first_set == second_set
 

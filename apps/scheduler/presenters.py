@@ -32,7 +32,12 @@ from apps.cases.models import (
     ResolutionKind,
     SchedulingUnit,
 )
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROFILE,
+    get_procedure_group,
+    safe_procedure_label,
+)
 from apps.cases.procedures import get_declared_procedure_types
 from apps.cases.units import unit_label
 
@@ -45,16 +50,29 @@ _DISPOSITION_LABELS = dict(DoctorDisposition.choices)
 _DATETIME_DISPLAY_FORMAT = "%d/%m/%Y %H:%M"
 
 
-def _procedure_label(procedure_type: str) -> str:
-    """Rótulo legível do procedimento (fallback: o próprio id do catálogo)."""
-    profile = _PROFILE_BY_TYPE.get(procedure_type)
-    return profile.label if profile is not None else procedure_type
+def _procedure_label(procedure_type: str, custom_label: str = "") -> str:
+    """Rótulo legível do procedimento (inclui custom_label e códigos históricos)."""
+    return safe_procedure_label(procedure_type, custom_label)
 
 
 def _procedure_subtype(procedure_type: str) -> str:
     """Subtipo do procedimento no catálogo (badge do card/detalhe)."""
     profile = _PROFILE_BY_TYPE.get(procedure_type)
-    return profile.doctor_subtipo if profile is not None else ""
+    if profile is not None:
+        return profile.doctor_subtipo
+    if procedure_type == UNCATALOGED_PROFILE.procedure_type:
+        return UNCATALOGED_PROFILE.doctor_subtipo
+    return ""
+
+
+def _declared_group_label(declared_group: str) -> str:
+    """Rótulo legível do grupo SUREM declarado (vazio se ausente)."""
+    if not declared_group:
+        return ""
+    try:
+        return get_procedure_group(declared_group).label
+    except KeyError:
+        return declared_group
 
 
 def _format_datetime(value: datetime | None) -> str:
@@ -94,7 +112,9 @@ def build_scheduler_case_detail_context(case: Case) -> dict[str, object]:
         declared.append(
             {
                 "procedure_type": procedure_type,
-                "label": _procedure_label(procedure_type),
+                "label": _procedure_label(
+                    procedure_type, row.custom_label if row is not None else ""
+                ),
                 "subtype": _procedure_subtype(procedure_type),
                 "disposition": disposition,
                 "disposition_label": _DISPOSITION_LABELS.get(disposition, disposition),
@@ -133,6 +153,7 @@ def build_scheduler_case_detail_context(case: Case) -> dict[str, object]:
             "birth_date": case.patient_birth_date,
         },
         "summary_text": summary_text,
+        "declared_group_label": _declared_group_label(case.declared_group),
         "declared": declared,
         "scheduling": scheduling,
         "has_scheduling": bool(

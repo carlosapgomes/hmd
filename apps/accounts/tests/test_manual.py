@@ -235,3 +235,18 @@ class TestNavbarManualLink:
         body = client.get(reverse("login")).content.decode()
 
         assert reverse("manual") not in body
+
+
+@pytest.mark.django_db
+class TestManualSuremGroups:
+    """R4 (slice 006): manual atualizado para 7 grupos SUREM e Sem recomendação."""
+
+    def test_manual_mentions_surem_groups_and_sem_recomendacao(
+        self, client: Client, nir_user: User
+    ) -> None:
+        body = _manual_body(client, nir_user)
+
+        assert "7 grupos" in body
+        assert "SUREM" in body
+        assert "Sem recomendação" in body
+        assert "não catalogado" in body

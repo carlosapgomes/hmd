@@ -884,3 +884,72 @@ def test_new_mode_lookup_event_uses_cns_origin(owner_user: User) -> None:
     assert event.payload["origin"] == "patient_cns"
     assert event.payload["matched"] is True
     assert _S1_CNS_A not in str(event.payload)
+
+
+# ── Slice 006 (grupos-exames-surem): exclusão de nao_catalogado ─────────────
+
+
+@_NEW_MODE
+@pytest.mark.django_db
+def test_new_mode_uncataloged_excluded_from_prior_case(owner_user: User) -> None:
+    """R1 (slice 006): nao_catalogado não casa com caso prévio no modo novo."""
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    current = _make_s1_case(
+        owner_user,
+        created_at=_decided_at(0.0),
+        agency_record_number="88801",
+        patient_name="Maria da Silva",
+        patient_cns=_S1_CNS_A,
+    )
+    decided_at = _decided_at(3.0, reference=current.created_at)
+    prior = _make_s1_case(
+        owner_user,
+        created_at=decided_at,
+        agency_record_number="88801",
+        patient_name="Maria da Silva",
+        patient_cns=_S1_CNS_A,
+    )
+    _declare(prior, UNCATALOGED_PROCEDURE_TYPE)
+    _decide(
+        prior,
+        UNCATALOGED_PROCEDURE_TYPE,
+        disposition=DoctorDisposition.DENIED,
+        reason="negado",
+        decided_at=decided_at,
+    )
+    _declare(current, UNCATALOGED_PROCEDURE_TYPE)
+
+    assert lookup_prior_case_context(current, UNCATALOGED_PROCEDURE_TYPE) is None
+
+
+@_LEGACY_MODE
+@pytest.mark.django_db
+def test_legacy_mode_uncataloged_excluded_from_prior_case(owner_user: User) -> None:
+    """R1 (slice 006): nao_catalogado também é excluído no modo legado."""
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    current = _make_s1_case(
+        owner_user,
+        created_at=_decided_at(0.0),
+        agency_record_number="88802",
+        patient_name="Maria da Silva",
+    )
+    decided_at = _decided_at(2.0, reference=current.created_at)
+    prior = _make_s1_case(
+        owner_user,
+        created_at=decided_at,
+        agency_record_number="88802",
+        patient_name="Maria da Silva",
+    )
+    _declare(prior, UNCATALOGED_PROCEDURE_TYPE)
+    _decide(
+        prior,
+        UNCATALOGED_PROCEDURE_TYPE,
+        disposition=DoctorDisposition.DENIED,
+        reason="negado",
+        decided_at=decided_at,
+    )
+    _declare(current, UNCATALOGED_PROCEDURE_TYPE)
+
+    assert lookup_prior_case_context(current, UNCATALOGED_PROCEDURE_TYPE) is None

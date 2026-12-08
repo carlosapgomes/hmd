@@ -1249,3 +1249,76 @@ def test_admin_close_texts_are_truthful_in_both_modes(minimization: bool, client
         assert "política vigente" in body
         assert "ADR-0010" in body
         assert "são minimizados" not in body
+
+
+# ── Slice 006 (grupos-exames-surem): filtros combinados, grupo e nao_catalogado ─
+
+
+@pytest.mark.django_db
+def test_dashboard_combined_group_and_procedure_type_filter_and_labels(client: Client) -> None:
+    """R3 (slice 006): listagem filtra por group + procedure_type e exibe custom_label/grupo/histórico."""
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    manager = _make_user("gestor-slice006")
+    client.force_login(manager)
+
+    case_uncat = Case.objects.create(
+        created_by=manager,
+        patient_name="Paciente Uncat Painel",
+        agency_record_number="PNL-001",
+        declared_group="radiointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=case_uncat,
+        procedure_type=UNCATALOGED_PROCEDURE_TYPE,
+        custom_label="Embolização esplênica",
+        declared_by_nir=True,
+    )
+
+    case_fleb = Case.objects.create(
+        created_by=manager,
+        patient_name="Paciente Fleb Painel",
+        agency_record_number="PNL-002",
+        declared_group="radiointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=case_fleb,
+        procedure_type="flebografia",
+        declared_by_nir=True,
+    )
+
+    case_hist = Case.objects.create(
+        created_by=manager,
+        patient_name="Paciente Historico Painel",
+        agency_record_number="PNL-003",
+        declared_group="cardiologia",
+    )
+    CaseProcedure.objects.bulk_create(
+        [
+            CaseProcedure(
+                case=case_hist,
+                procedure_type="codigo_historico_x",
+                declared_by_nir=True,
+            )
+        ]
+    )
+
+    url = reverse("dashboard:home")
+    resp = client.get(
+        url,
+        {"group": "radiointervencao", "procedure_type": UNCATALOGED_PROCEDURE_TYPE},
+    )
+    assert resp.status_code == 200
+    body = resp.content.decode()
+    assert "Casos por grupo SUREM" in body
+    assert "Não catalogado / Outros" in body
+    assert "Paciente Uncat Painel" in body
+    assert "Embolização esplênica" in body
+    assert "Radiointervenção" in body
+    assert "Paciente Fleb Painel" not in body
+    assert "Paciente Historico Painel" not in body
+
+    # Sem filtro: código histórico não é omitido silenciosamente.
+    resp_all = client.get(url)
+    assert resp_all.status_code == 200
+    assert "codigo_historico_x" in resp_all.content.decode()

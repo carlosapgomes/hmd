@@ -71,6 +71,9 @@
         <h2 class="h5 mb-0">Procedimentos declarados e decisões médicas</h2>
       </div>
       <div class="card-body">
+        {% if declared_group_label %}
+        <p class="small text-muted mb-2"><strong>Grupo informado pelo NIR:</strong> {{ declared_group_label }}</p>
+        {% endif %}
         {% if declared %}
         <ul class="list-group list-group-flush">
           {% for procedure in declared %}

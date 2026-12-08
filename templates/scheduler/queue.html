@@ -13,6 +13,13 @@
     <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
       <form method="get" action="{% url 'scheduler:queue' %}" class="d-flex flex-wrap align-items-center gap-2">
         <input type="hidden" name="tab" value="{{ tab }}">
+        <label for="group-filter" class="form-label mb-0">Grupo</label>
+        <select class="form-select form-select-sm w-auto" name="group" id="group-filter">
+          <option value=""{% if not group %} selected{% endif %}>Todos</option>
+          {% for option in group_options %}
+          <option value="{{ option.value }}"{% if group == option.value %} selected{% endif %}>{{ option.label }}</option>
+          {% endfor %}
+        </select>
         <label for="procedure-type-filter" class="form-label mb-0">Procedimento</label>
         <select class="form-select form-select-sm w-auto" name="procedure_type" id="procedure-type-filter">
           <option value=""{% if not procedure_type %} selected{% endif %}>Todos</option>
@@ -66,7 +73,7 @@
 
     <div
       id="scheduler-queue-content"
-      hx-get="{% url 'scheduler:queue_partial' %}?tab={{ tab }}{% if procedure_type %}&procedure_type={{ procedure_type }}{% endif %}{% if page_obj.number > 1 %}&page={{ page_obj.number }}{% endif %}"
+      hx-get="{% url 'scheduler:queue_partial' %}?tab={{ tab }}{% if group %}&group={{ group }}{% endif %}{% if procedure_type %}&procedure_type={{ procedure_type }}{% endif %}{% if page_obj.number > 1 %}&page={{ page_obj.number }}{% endif %}"
       hx-trigger="every 20s"
       hx-swap="innerHTML"
     >

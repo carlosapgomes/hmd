@@ -89,7 +89,15 @@ from apps.cases.models import (
     ResolutionKind,
 )
 from apps.cases.navigation import resolve_safe_next_url
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_GROUPS,
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_LABEL,
+    UNCATALOGED_PROCEDURE_TYPE,
+    UNCATALOGED_PROFILE,
+    get_procedure_group,
+    safe_procedure_label,
+)
 from apps.cases.units import unit_label
 
 from .forms import (
@@ -186,6 +194,39 @@ _PROFILE_BY_TYPE = {profile.procedure_type: profile for profile in PROCEDURE_PRO
 _CATALOG_INDEX: dict[str, int] = {
     profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
 }
+_CATALOG_INDEX[UNCATALOGED_PROCEDURE_TYPE] = len(PROCEDURE_PROFILES)
+_GROUP_SLUGS: frozenset[str] = frozenset(group.slug for group in PROCEDURE_GROUPS)
+_GROUP_OPTIONS: list[dict[str, str]] = [
+    {"value": group.slug, "label": group.label} for group in PROCEDURE_GROUPS
+]
+_PROCEDURE_TYPE_OPTIONS: list[dict[str, str]] = [
+    {"value": profile.procedure_type, "label": profile.label} for profile in PROCEDURE_PROFILES
+] + [{"value": UNCATALOGED_PROCEDURE_TYPE, "label": UNCATALOGED_PROCEDURE_LABEL}]
+_VALID_PROCEDURE_TYPES: frozenset[str] = frozenset(
+    option["value"] for option in _PROCEDURE_TYPE_OPTIONS
+)
+
+
+def _procedure_subtype(procedure_type: str) -> str:
+    """Subtipo médico defensivo para cards da fila (inclui nao_catalogado e legados)."""
+    profile = _PROFILE_BY_TYPE.get(procedure_type)
+    if profile is not None:
+        return profile.doctor_subtipo
+    if procedure_type == UNCATALOGED_PROCEDURE_TYPE:
+        return UNCATALOGED_PROFILE.doctor_subtipo
+    return ""
+
+
+def _declared_group_label(declared_group: str) -> str:
+    """Rótulo legível do grupo SUREM declarado (vazio se ausente)."""
+    if not declared_group:
+        return ""
+    try:
+        return get_procedure_group(declared_group).label
+    except KeyError:
+        return declared_group
+
+
 # Rótulo legível da disposição médica atual da row (DoctorDisposition) —
 # OLI-002 D8: projeção das rows já pré-carregadas, sem query por card.
 _DISPOSITION_LABELS = dict(DoctorDisposition.choices)
@@ -264,7 +305,7 @@ def _queue_item(
     sem tocar o banco.
     """
     rows = [row for row in case.procedures.all() if row.declared_by_nir]
-    rows.sort(key=lambda row: _CATALOG_INDEX[row.procedure_type])
+    rows.sort(key=lambda row: _CATALOG_INDEX.get(row.procedure_type, len(_CATALOG_INDEX)))
     scheduled_unit = case.scheduled_unit
     unit_label_text = unit_label(scheduled_unit) if scheduled_unit else ""
     decider = case.scheduling_decided_by if include_decider else None
@@ -291,10 +332,11 @@ def _queue_item(
         "unit_label": unit_label_text,
         "reopen_reason": case.scheduling_reopen_reason.strip(),
         "lock": compute_lock_display(case, user),
+        "declared_group_label": _declared_group_label(case.declared_group),
         "procedures": [
             {
-                "label": _PROFILE_BY_TYPE[row.procedure_type].label,
-                "subtype": _PROFILE_BY_TYPE[row.procedure_type].doctor_subtipo,
+                "label": safe_procedure_label(row.procedure_type, row.custom_label),
+                "subtype": _procedure_subtype(row.procedure_type),
                 "disposition_label": _DISPOSITION_LABELS.get(
                     row.doctor_disposition, row.doctor_disposition
                 ),
@@ -321,10 +363,12 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
     tab = request.GET.get("tab", "aguardando")
     if tab not in TAB_STATUSES:
         tab = "aguardando"
+    requested_group = request.GET.get("group", "")
+    group = requested_group if tab == "aguardando" and requested_group in _GROUP_SLUGS else ""
     requested_procedure_type = request.GET.get("procedure_type", "")
     procedure_type = (
         requested_procedure_type
-        if tab == "aguardando" and requested_procedure_type in _PROFILE_BY_TYPE
+        if tab == "aguardando" and requested_procedure_type in _VALID_PROCEDURE_TYPES
         else ""
     )
 
@@ -354,6 +398,16 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
         )
     else:
         cases = Case.objects.filter(status__in=TAB_STATUSES[tab])
+        if group:
+            group_types = get_procedure_group(group).procedure_types
+            cases = cases.filter(
+                Q(declared_group=group)
+                | Q(
+                    declared_group="",
+                    procedures__declared_by_nir=True,
+                    procedures__procedure_type__in=group_types,
+                )
+            ).distinct()
         if procedure_type:
             cases = cases.filter(
                 procedures__declared_by_nir=True,
@@ -397,16 +451,17 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
     ]
 
     filter_parts: list[tuple[str, str]] = [("tab", tab)]
+    if group:
+        filter_parts.append(("group", group))
     if procedure_type:
         filter_parts.append(("procedure_type", procedure_type))
 
     return {
         "tab": tab,
+        "group": group,
+        "group_options": _GROUP_OPTIONS,
         "procedure_type": procedure_type,
-        "procedure_type_options": [
-            {"value": profile.procedure_type, "label": profile.label}
-            for profile in PROCEDURE_PROFILES
-        ],
+        "procedure_type_options": _PROCEDURE_TYPE_OPTIONS,
         "page_obj": page,
         "items": items,
         "filter_qs": urlencode(filter_parts),

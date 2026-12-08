@@ -62,6 +62,7 @@ from apps.cases.models import (
     ReappearanceState,
     ResolutionKind,
 )
+from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
 from apps.cases.procedures import get_declared_procedure_types
 from apps.cases.reappearance import (
     IdentitySignals,
@@ -448,6 +449,10 @@ def lookup_prior_case_context(case: Case, procedure_type: str) -> PriorCaseSumma
     aplicado; caso contrário, match por nº de ocorrência (7 dias) > fallback
     por nome+nascimento (15 dias).
     """
+    if procedure_type == UNCATALOGED_PROCEDURE_TYPE:
+        return None
+    if UNCATALOGED_PROCEDURE_TYPE in get_declared_procedure_types(case):
+        return None
     if is_reappearance_enabled():
         return _lookup_new_mode(case, procedure_type)
     applied_summary = _lookup_applied_prior_context_when_flag_off(case, procedure_type)

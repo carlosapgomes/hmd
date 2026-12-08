@@ -37,6 +37,9 @@ django-fsm substituído por django-fsm-2 (MIT; API django-fsm preservada — vie
 
 ## Estado atual (execução do roadmap)
 
+**Micro-change `ativacao-prompts-grupos` (1 slice TDD, `skip_specs`, ARQUIVADA em 2026-12-08)**:
+migration de dados `apps/llm/migrations/0003_activate_group_prompts.py` (`d6a7232`) — promove para `max(version)+1` os 16 prompts cujo conteúdo mudou em `grupos-exames-surem` (`llm1.system`, `llm2.system`, 14 `proc.*.llm2.user`) e cria a v1 ativa dos 2 novos (`proc.nao_catalogado.llm1.user` / `.llm2.user`) em bancos já populados, preservando `ATTACHMENT_VERIFICATION` intacto e mantendo no-op em bancos vazios (idempotente; reverso no-op). Help/docstring de `seed_prompts` corrigidos (31 → 33 templates). Gate completo: `makemigrations --check`, `ruff`, `format`, `mypy` limpos; **2985 passed** (`TEST_DB_PORT=55438`). **Operação no deploy:** `manage.py migrate` obrigatório (`cases.0018`, `cases.0019`, `llm.0003`), com `manage.py seed_prompts` como rede de segurança; pós-deploy: 33 prompts ativos (16 em v3, 2 de `nao_catalogado` em v1), 15 linhas em `ProcedureSpecialtyRouting` e smoke test de caso `nao_catalogado` com «Sem recomendação».
+
 **Change `grupos-exames-surem` (6 slices TDD + gate, ARQUIVADA em 2026-12-08)**:
 reorganização da entrada NIR em **7 grupos SUREM** (`cardiologia`, `angioplastia_membros`,
 `arteriografia`, `filtro_veia_cava`, `implante_permicath`, `neurointervencao`,
@@ -62,8 +65,7 @@ Dashboard e atualização do manual (`templates/accounts/manual.html`). Gate fin
 ruff/format/mypy/Django check/makemigrations limpos, **2977 passed** (`TEST_DB_PORT=55438`).
 Specs promovidas em 7 capacidades (`case-management`, `intake-nir`, `llm-pipeline`,
 `doctor-decision`, `scheduling`, `dashboard`, `case-reappearance`); `openspec validate --specs`
-18/18. **Operação no deploy:** executar `manage.py migrate` (migrations `0018` e `0019`) e
-`manage.py seed_prompts` (33 templates).
+18/18. **Operação no deploy:** executar `manage.py migrate` obrigatório (`cases.0018`, `cases.0019` e `llm.0003`) e `manage.py seed_prompts` como rede de segurança.
 
 **Change `admin-lista-usuarios-nome-completo` (1 slice + gate, ARQUIVADA em 2026-11-25)**:
 lista de usuários do Django admin ganha a coluna calculada «Nome completo»

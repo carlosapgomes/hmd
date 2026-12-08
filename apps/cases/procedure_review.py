@@ -26,7 +26,13 @@ from django.utils import timezone
 
 from apps.cases.events import CaseEventType
 from apps.cases.models import ActorType, Case, CaseEvent
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_GROUPS,
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    get_procedure_group,
+    safe_procedure_label,
+)
 from apps.cases.procedures import get_declared_procedure_types
 from apps.cases.units import unit_label
 
@@ -65,9 +71,12 @@ FAILED_REASONS = frozenset(
 GATE_REASONS = frozenset({REASON_REVIEW_SUPERSEDED, REASON_DECLARATION_CHANGED})
 
 _CATALOG_ORDER: dict[str, int] = {
-    profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
+    **{profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)},
+    UNCATALOGED_PROCEDURE_TYPE: len(PROCEDURE_PROFILES),
 }
 _CATALOG_TYPES = frozenset(_CATALOG_ORDER)
+_GROUP_SLUGS = frozenset(group.slug for group in PROCEDURE_GROUPS)
+_CATCH_ALL_GROUP = "radiointervencao"
 _POLICY_RECOMMENDATIONS = frozenset({"recomenda_aceitar", "recomenda_recusar"})
 _LLM_SUGGESTIONS = frozenset({"aceitar", "recusar"})
 
@@ -292,21 +301,42 @@ def validate_confirmation(case: Case, event: CaseEvent) -> ConfirmationValidity:
     review_event_id = payload.get("review_event_id")
     if not _is_int(review_event_id):
         return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
-    previous = payload.get("previous_declared_procedures")
-    confirmed = payload.get("confirmed_procedures")
-    if not isinstance(previous, list) or not previous:
-        return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
-    if not isinstance(confirmed, list) or len(confirmed) != 1:
-        return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
-    if any(not isinstance(item, str) or item not in _CATALOG_TYPES for item in previous):
-        return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
-    if any(not isinstance(item, str) or item not in _CATALOG_TYPES for item in confirmed):
-        return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
-    selection_changed = payload.get("selection_changed")
-    if not isinstance(selection_changed, bool):
-        return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
-    if selection_changed != (list(previous) != list(confirmed)):
-        return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+    is_group_payload = "confirmed_group" in payload
+    previous_group: str = ""
+    confirmed_group: str = ""
+    confirmed_list: list[str] = []
+    if is_group_payload:
+        previous_group_raw = payload.get("previous_declared_group")
+        confirmed_group_raw = payload.get("confirmed_group")
+        if not isinstance(previous_group_raw, str) or previous_group_raw not in _GROUP_SLUGS:
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        if not isinstance(confirmed_group_raw, str) or confirmed_group_raw not in _GROUP_SLUGS:
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        selection_changed = payload.get("selection_changed")
+        if not isinstance(selection_changed, bool):
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        if selection_changed != (previous_group_raw != confirmed_group_raw):
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        previous_group = previous_group_raw
+        confirmed_group = confirmed_group_raw
+        _ = previous_group
+    else:
+        previous = payload.get("previous_declared_procedures")
+        confirmed = payload.get("confirmed_procedures")
+        if not isinstance(previous, list) or not previous:
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        if not isinstance(confirmed, list) or len(confirmed) != 1:
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        if any(not isinstance(item, str) or item not in _CATALOG_TYPES for item in previous):
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        if any(not isinstance(item, str) or item not in _CATALOG_TYPES for item in confirmed):
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        selection_changed = payload.get("selection_changed")
+        if not isinstance(selection_changed, bool):
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        if selection_changed != (list(previous) != list(confirmed)):
+            return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
+        confirmed_list = list(confirmed)
     justification = payload.get("justification")
     if not isinstance(justification, str):
         return ConfirmationValidity(valid=False, reason=REASON_PAYLOAD_INVALID)
@@ -354,9 +384,23 @@ def validate_confirmation(case: Case, event: CaseEvent) -> ConfirmationValidity:
     review = latest_review_event(case)
     if review is None or review.pk != review_event_id:
         return ConfirmationValidity(valid=False, reason=REASON_REVIEW_SUPERSEDED)
-    declared = list(get_declared_procedure_types(case))
-    if declared != list(confirmed):
-        return ConfirmationValidity(valid=False, reason=REASON_DECLARATION_CHANGED)
+    if is_group_payload:
+        if case.declared_group != confirmed_group:
+            fallback_applied = (
+                case.declared_group == _CATCH_ALL_GROUP
+                and CaseEvent.objects.filter(
+                    case=case,
+                    event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED,
+                    payload__confirmation_event_id=event.pk,
+                    payload__fallback_catch_all=True,
+                ).exists()
+            )
+            if not fallback_applied:
+                return ConfirmationValidity(valid=False, reason=REASON_DECLARATION_CHANGED)
+    else:
+        declared = list(get_declared_procedure_types(case))
+        if declared != confirmed_list:
+            return ConfirmationValidity(valid=False, reason=REASON_DECLARATION_CHANGED)
     return ConfirmationValidity(valid=True, reason=REASON_OK)
 
 
@@ -375,29 +419,34 @@ def get_valid_confirmation(case: Case) -> tuple[tuple[str, ...] | None, CaseEven
 
     Sem confirmação ou com a mais recente inválida, devolve ``(None, evento)``
     sem tentar confirmação antiga — quem trata INVALIDATED/FAILED/gate é o
-    chamador (worker), nunca este leitor.
+    chamador (worker), nunca este leitor. Para confirmações de grupo, retorna
+    os procedimentos materializados no caso (quando presentes) ou ``None``.
     """
     event, validity = latest_confirmation_validity(case)
     if event is None or validity is None or not validity.valid:
         return None, event
     payload = event.payload
     assert isinstance(payload, dict)
+    if "confirmed_group" in payload:
+        declared = get_declared_procedure_types(case)
+        return (declared, event) if declared else (None, event)
     confirmed = payload.get("confirmed_procedures")
     assert isinstance(confirmed, list)
     ordered = tuple(sorted((str(item) for item in confirmed), key=_CATALOG_ORDER.__getitem__))
     return ordered, event
 
 
-# ── Aviso médico + auditoria legível (slice 004, D8/R1–R2) ─────────────────
-
-_PROFILE_LABEL_BY_TYPE: dict[str, str] = {
-    profile.procedure_type: profile.label for profile in PROCEDURE_PROFILES
-}
-
-
 def _type_label(procedure_type: str) -> str:
     """Rótulo canônico do tipo (fallback: o próprio código)."""
-    return _PROFILE_LABEL_BY_TYPE.get(procedure_type, procedure_type)
+    return safe_procedure_label(procedure_type)
+
+
+def _group_label(group_slug: str) -> str:
+    """Rótulo canônico do grupo SUREM (fallback: o próprio slug)."""
+    try:
+        return get_procedure_group(group_slug).label
+    except KeyError:
+        return group_slug
 
 
 def _ordered_labels(procedure_types: Iterable[str]) -> str:
@@ -450,12 +499,30 @@ def build_doctor_confirmation_notice(case: Case) -> dict[str, object] | None:
     if confirmation.actor_id is None:
         return None
     payload = confirmation.payload
-    confirmed = _sanitized_procedure_list(payload.get("confirmed_procedures"))
-    if len(confirmed) != 1:
-        return None
-    previous = _sanitized_procedure_list(payload.get("previous_declared_procedures"))
-    if not previous:
-        return None
+    is_group_payload = "confirmed_group" in payload
+    previous: tuple[str, ...] = ()
+    if is_group_payload:
+        confirmed_group = payload.get("confirmed_group")
+        previous_group = payload.get("previous_declared_group")
+        if (
+            not isinstance(confirmed_group, str)
+            or confirmed_group not in _GROUP_SLUGS
+            or not isinstance(previous_group, str)
+            or previous_group not in _GROUP_SLUGS
+        ):
+            return None
+        confirmed = _sanitized_procedure_list(applied.payload.get("effective_procedures"))
+        confirmed_label = _group_label(confirmed_group)
+        previous_label = _group_label(previous_group)
+    else:
+        confirmed = _sanitized_procedure_list(payload.get("confirmed_procedures"))
+        if len(confirmed) != 1:
+            return None
+        previous = _sanitized_procedure_list(payload.get("previous_declared_procedures"))
+        if not previous:
+            return None
+        confirmed_label = _ordered_labels(confirmed)
+        previous_label = _ordered_labels(previous)
     selection_changed = payload.get("selection_changed")
     if not isinstance(selection_changed, bool):
         return None
@@ -484,9 +551,9 @@ def build_doctor_confirmation_notice(case: Case) -> dict[str, object] | None:
     timestamp = confirmation.timestamp
     return {
         "confirmed_procedures": confirmed,
-        "confirmed_label": _ordered_labels(confirmed),
+        "confirmed_label": confirmed_label,
         "previous_declared_procedures": previous,
-        "previous_label": _ordered_labels(previous),
+        "previous_label": previous_label,
         "selection_changed": selection_changed,
         "original_detected": original,
         "original_label": _ordered_labels(original),
@@ -542,17 +609,34 @@ def event_detail_lines(event: CaseEvent) -> list[str]:
     payload = event.payload if isinstance(event.payload, dict) else {}
     event_type = event.event_type
     if event_type == CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED:
-        previous = _sanitized_procedure_list(payload.get("previous_declared_procedures"))
-        confirmed = _sanitized_procedure_list(payload.get("confirmed_procedures"))
-        if not previous or not confirmed:
-            return []
         lines: list[str] = []
-        if payload.get("selection_changed"):
-            lines.append(
-                f"Seleção alterada: {_ordered_labels(previous)} → {_ordered_labels(confirmed)}."
-            )
+        if "confirmed_group" in payload:
+            previous_group = payload.get("previous_declared_group")
+            confirmed_group = payload.get("confirmed_group")
+            if (
+                not isinstance(previous_group, str)
+                or previous_group not in _GROUP_SLUGS
+                or not isinstance(confirmed_group, str)
+                or confirmed_group not in _GROUP_SLUGS
+            ):
+                return []
+            if payload.get("selection_changed"):
+                lines.append(
+                    f"Grupo alterado: {_group_label(previous_group)} → {_group_label(confirmed_group)}."
+                )
+            else:
+                lines.append(f"Grupo mantido: {_group_label(confirmed_group)}.")
         else:
-            lines.append(f"Seleção mantida: {_ordered_labels(confirmed)}.")
+            previous = _sanitized_procedure_list(payload.get("previous_declared_procedures"))
+            confirmed = _sanitized_procedure_list(payload.get("confirmed_procedures"))
+            if not previous or not confirmed:
+                return []
+            if payload.get("selection_changed"):
+                lines.append(
+                    f"Seleção alterada: {_ordered_labels(previous)} → {_ordered_labels(confirmed)}."
+                )
+            else:
+                lines.append(f"Seleção mantida: {_ordered_labels(confirmed)}.")
         justification = payload.get("justification")
         if isinstance(justification, str) and justification.strip():
             lines.append(f"Justificativa: {justification.strip()}")

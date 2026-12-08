@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Literal, TypedDict
 
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import PROCEDURE_PROFILES, UNCATALOGED_PROCEDURE_TYPE
 from apps.llm.models import PromptTemplate
 from apps.llm.prompts_seed import system_prompt_name, user_prompt_name
 
@@ -32,7 +32,8 @@ class ChatMessage(TypedDict):
 
 # Posição de cada tipo no registro canônico do catálogo (R3: ordem canônica).
 _CANONICAL_ORDER: dict[str, int] = {
-    profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
+    **{profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)},
+    UNCATALOGED_PROCEDURE_TYPE: len(PROCEDURE_PROFILES),
 }
 
 # Seção de payload anexada ao user, por estágio (placeholders; o chamador

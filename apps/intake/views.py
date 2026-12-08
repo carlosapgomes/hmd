@@ -78,13 +78,17 @@ from apps.cases.models import (
     DoctorDisposition,
 )
 from apps.cases.navigation import resolve_safe_next_url
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_GROUPS,
+    PROCEDURE_PROFILES,
+    get_procedure_group,
+    safe_procedure_label,
+)
 from apps.cases.procedure_review import (
     has_procedure_review_marker,
     latest_review_event,
     source_fingerprint_for_case,
 )
-from apps.cases.procedures import get_declared_procedure_types
 from apps.cases.reappearance import (
     ConferenceResponseOutcome,
     ReappearanceDriftError,
@@ -160,11 +164,14 @@ _DEFAULT_MY_CASES_TAB = "active"
 # do escopo por criador, antes dos sufixos de desambiguação (D4).
 _MY_CASES_MIN_SEARCH_LENGTH = 3
 _MY_CASES_STATUS_VALUES = frozenset(status.value for status in CaseStatus)
-_MY_CASES_PROCEDURE_TYPE_VALUES = frozenset(_PROCEDURE_LABELS_BY_TYPE)
-# Opções do filtro de tipo: (valor, rótulo) na ordem canônica do catálogo.
-_MY_CASES_PROCEDURE_TYPE_OPTIONS: tuple[tuple[str, str], ...] = tuple(
-    _PROCEDURE_LABELS_BY_TYPE.items()
+_MY_CASES_GROUP_VALUES = frozenset(group.slug for group in PROCEDURE_GROUPS)
+# Opções do filtro de grupo SUREM: (slug, rótulo) na ordem canônica.
+_MY_CASES_GROUP_OPTIONS: tuple[tuple[str, str], ...] = tuple(
+    (group.slug, group.label) for group in PROCEDURE_GROUPS
 )
+_PROCEDURE_ORDER_INDEX: dict[str, int] = {
+    profile.procedure_type: idx for idx, profile in enumerate(PROCEDURE_PROFILES)
+}
 
 # Resultado do encerramento administrativo no card de "meus casos" (R3/D4):
 # prefixo fixo + rótulo legível do catálogo de motivos de ``apps/cases/closure.py``
@@ -192,13 +199,45 @@ def _procedure_labels(declared_types: list[str]) -> list[str]:
 
 
 def _declared_types_from_rows(case: Case) -> list[str]:
-    """Tipos declarados do caso a partir das rows já carregadas do prefetch.
-
-    Equivale ao leitor de ``apps.cases.procedures`` aplicado sobre o manager
-    ``procedures`` pré-carregado (sem query extra por caso); a ordem de
-    exibição é resolvida por ``_procedure_labels``.
-    """
+    """Tipos declarados do caso a partir das rows já carregadas do prefetch."""
     return [row.procedure_type for row in case.procedures.all() if row.declared_by_nir]
+
+
+def _declared_group_label(case: Case) -> str:
+    """Rótulo legível do grupo SUREM declarado no caso, ou ``""`` para histórico."""
+    if not case.declared_group:
+        return ""
+    try:
+        return get_procedure_group(case.declared_group).label
+    except KeyError:
+        return case.declared_group
+
+
+def _my_cases_procedure_labels(case: Case) -> list[str]:
+    """Rótulos dos procedimentos para o card de «Casos em Processamento» (R3).
+
+    Casos novos (``declared_group`` preenchido) exibem os procedimentos
+    identificados/materializados (com ``custom_label`` em ``nao_catalogado``);
+    casos históricos (``declared_group == ""``) preservam seus
+    ``CaseProcedure(declared_by_nir=True)`` normalmente.
+    """
+    rows = list(case.procedures.all())
+    if not rows:
+        return []
+    if case.declared_group:
+        relevant = [row for row in rows if row.detection_status != DetectionStatus.NOT_DETECTED]
+        if not relevant:
+            relevant = rows
+    else:
+        relevant = [row for row in rows if row.declared_by_nir]
+    ordered = sorted(
+        relevant,
+        key=lambda row: (
+            _PROCEDURE_ORDER_INDEX.get(row.procedure_type, len(_PROCEDURE_ORDER_INDEX)),
+            row.procedure_type,
+        ),
+    )
+    return [safe_procedure_label(row.procedure_type, row.custom_label) for row in ordered]
 
 
 def _procedure_rows(case: Case) -> list[dict[str, object]]:
@@ -345,7 +384,7 @@ def intake_home(request: HttpRequest) -> HttpResponse:
                     user=user,
                     role=active_role,
                     files=form.cleaned_data["documents"],
-                    procedure_type=form.cleaned_data["procedure_type"],
+                    declared_group=form.cleaned_data["declared_group"],
                     attachments=form.cleaned_data["attachments"],
                 )
             except IntakeValidationError as exc:
@@ -396,16 +435,16 @@ def _build_my_cases_context(request: HttpRequest) -> dict[str, object]:
     status_filter = request.GET.get("status", "")
     if status_filter not in _MY_CASES_STATUS_VALUES:
         status_filter = ""
-    procedure_type_filter = request.GET.get("procedure_type", "")
-    if procedure_type_filter not in _MY_CASES_PROCEDURE_TYPE_VALUES:
-        procedure_type_filter = ""
+    group_filter = request.GET.get("group", "")
+    if group_filter not in _MY_CASES_GROUP_VALUES:
+        group_filter = ""
     filter_params: list[tuple[str, str]] = []
     if search:
         filter_params.append(("q", search))
     if status_filter:
         filter_params.append(("status", status_filter))
-    if procedure_type_filter:
-        filter_params.append(("procedure_type", procedure_type_filter))
+    if group_filter:
+        filter_params.append(("group", group_filter))
     filter_qs = urlencode(filter_params)
     partial_params = [("tab", current_tab), *filter_params]
     partial_url = f"{reverse('intake:my_cases_partial')}?{urlencode(partial_params)}"
@@ -422,10 +461,15 @@ def _build_my_cases_context(request: HttpRequest) -> dict[str, object]:
         filtered_cases = filtered_cases.filter(agency_record_number__icontains=search)
     if status_filter:
         filtered_cases = filtered_cases.filter(status=status_filter)
-    if procedure_type_filter:
+    if group_filter:
+        group_types = get_procedure_group(group_filter).procedure_types
         filtered_cases = filtered_cases.filter(
-            procedures__declared_by_nir=True,
-            procedures__procedure_type=procedure_type_filter,
+            Q(declared_group=group_filter)
+            | Q(
+                declared_group="",
+                procedures__declared_by_nir=True,
+                procedures__procedure_type__in=group_types,
+            )
         ).distinct()
 
     page_cases = list(
@@ -451,7 +495,8 @@ def _build_my_cases_context(request: HttpRequest) -> dict[str, object]:
                 "origin_unit": case.origin_unit or "",
                 "transport_label": case.get_transport_type_display() if case.transport_type else "",
                 "transport_badge_class": TRANSPORT_BADGE_CLASSES.get(case.transport_type or "", ""),
-                "procedure_labels": _procedure_labels(_declared_types_from_rows(case)),
+                "declared_group_label": _declared_group_label(case),
+                "procedure_labels": _my_cases_procedure_labels(case),
                 "agency_record_number": case.agency_record_number or "—",
                 # Sufixo só para nº duplicado E preenchido; senão "" (card
                 # idêntico ao de antes — o template apenas renderiza).
@@ -466,12 +511,12 @@ def _build_my_cases_context(request: HttpRequest) -> dict[str, object]:
         "items": items,
         "current_tab": current_tab,
         "active_count": active_cases.count(),
-        # Filtros vigentes (form ecoa ``q``/``status``/``procedure_type``).
+        # Filtros vigentes (form ecoa ``q``/``status``/``group``).
         "search": search,
         "status_filter": status_filter,
-        "procedure_type_filter": procedure_type_filter,
+        "group_filter": group_filter,
         "status_options": CaseStatus.choices,
-        "procedure_type_options": _MY_CASES_PROCEDURE_TYPE_OPTIONS,
+        "group_options": _MY_CASES_GROUP_OPTIONS,
         "filter_qs": filter_qs,
         "partial_url": partial_url,
     }
@@ -868,13 +913,13 @@ def _assemble_case_detail_context(
             initial: dict[str, object] = {"source_fingerprint": fingerprint or ""}
             if review is not None:
                 initial["review_event_id"] = review.pk
-            declared = get_declared_procedure_types(case)
-            if len(declared) == 1:
-                initial["procedure_type"] = declared[0]
+            if case.declared_group:
+                initial["declared_group"] = case.declared_group
             form = ProcedureReviewForm(initial=initial)
 
     return {
         "case": case,
+        "declared_group_label": _declared_group_label(case),
         "status_label": case.get_status_display(),
         "documents": documents,
         "pdf_items": pdf_items,
@@ -1034,7 +1079,7 @@ def case_resubmit(request: HttpRequest, case_id: uuid.UUID) -> HttpResponse:
         if form.is_valid():
             documents = form.cleaned_data["documents"]
             attachments = form.cleaned_data["attachments"]
-            procedure_type = form.cleaned_data["procedure_type"]
+            declared_group = form.cleaned_data["declared_group"]
             correction_reason = form.cleaned_data["correction_reason"]
             # O reenvio corrigido aceita exatamente 1 PDF (serviço, D5); o campo
             # coleta a lista (o hint do form anuncia o único arquivo, slice 003)
@@ -1048,7 +1093,7 @@ def case_resubmit(request: HttpRequest, case_id: uuid.UUID) -> HttpResponse:
                         user=user,
                         role=active_role,
                         file=documents[0],
-                        procedure_type=procedure_type,
+                        declared_group=declared_group,
                         correction_reason=correction_reason,
                         attachments=attachments,
                     )
@@ -1392,11 +1437,11 @@ def procedure_review_confirm(request: HttpRequest, case_id: uuid.UUID) -> HttpRe
         case_id=case_id,
     )
     detail_url = reverse("intake:case_detail", args=[case.case_id])
-    selected = request.POST.getlist("procedure_type")
+    selected = request.POST.getlist("declared_group")
     form = ProcedureReviewForm(request.POST)
     valid = form.is_valid()
     if len(selected) != 1:
-        form.add_error("procedure_type", "Selecione exatamente um procedimento do catálogo.")
+        form.add_error("declared_group", "Selecione exatamente um grupo do catálogo.")
         valid = False
     if valid:
         try:
@@ -1404,7 +1449,7 @@ def procedure_review_confirm(request: HttpRequest, case_id: uuid.UUID) -> HttpRe
                 case=case,
                 user=user,
                 role=active_role,
-                procedure_type=form.cleaned_data["procedure_type"],
+                declared_group=form.cleaned_data["declared_group"],
                 review_acknowledged=form.cleaned_data["review_acknowledged"],
                 review_justification=form.cleaned_data["review_justification"],
                 review_event_id=form.cleaned_data["review_event_id"],
@@ -1475,9 +1520,7 @@ def procedure_review_confirm(request: HttpRequest, case_id: uuid.UUID) -> HttpRe
     display_form = ProcedureReviewForm(display_data)
     display_form.is_valid()
     if len(selected) != 1:
-        display_form.add_error(
-            "procedure_type", "Selecione exatamente um procedimento do catálogo."
-        )
+        display_form.add_error("declared_group", "Selecione exatamente um grupo do catálogo.")
     for message in form.non_field_errors():
         display_form.add_error(None, message)
     full_case = get_object_or_404(

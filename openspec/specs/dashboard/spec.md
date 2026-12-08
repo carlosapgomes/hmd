@@ -38,10 +38,9 @@ O sistema SHALL exibir painel por período (hoje, 7 dias, 30 dias, tudo) com fon
 - **WHEN** resumo é calculado, inclusive com feature desligada
 - **THEN** esse envio conta em Total e Encerrados, mas não em Em andamento, agendados, negados ou encerramentos administrativos
 
-
 ### Requirement: Quebra por tipo de procedimento e unidade
 
-O sistema SHALL quebrar métricas por tipo (total, aprovados, negados, sem decisão, na ordem canônica) e unidade (1 e 2), com tempo médio até decisão médica. Casos encerrados por reapresentação SHALL ser excluídos de todas as contagens por procedimento, inclusive Total e Pendentes; auditoria e listagem preservam esses envios. Resultados reais do representante mantido permanecem contados.
+O sistema SHALL quebrar métricas por **tipo de procedimento** (os 14 catalogados na ordem canônica mais `nao_catalogado` como linha agregada) e por **grupo de entrada SUREM** (7 grupos), além de unidade (1 e 2) e tempo médio até decisão médica. Casos encerrados por reapresentação continuam excluídos de todas as contagens por procedimento/grupo.
 
 #### Scenario: Tabela por tipo com decisões
 - **GIVEN** pedidos não encerrados por reapresentação com procedimentos declarados/decididos
@@ -61,6 +60,11 @@ O sistema SHALL quebrar métricas por tipo (total, aprovados, negados, sem decis
 - **WHEN** tabela por procedimento é calculada
 - **THEN** somente o mantido contribui às contagens; os três encerrados continuam encontráveis na listagem e auditoria
 
+#### Scenario: Tabela por procedimento inclui não catalogado e quebra por grupo
+
+- **GIVEN** casos não encerrados por reapresentação com procedimentos catalogados e `nao_catalogado`
+- **WHEN** o painel é aberto
+- **THEN** a tabela por procedimento inclui a linha de `nao_catalogado` e o painel exibe a agregação pelos 7 grupos SUREM
 
 ### Requirement: Acesso ao painel
 
@@ -84,28 +88,9 @@ O painel SHALL ser acessível apenas a usuários com papel ativo `manager` ou `a
 - **WHEN** abre a rota do painel diretamente pela URL
 - **THEN** recebe HTTP 403 e o link do painel não aparece na sua navbar
 
-
 ### Requirement: Lista de casos no painel
 
-O painel SHALL exibir, abaixo das métricas, a lista dos casos com
-identificação completa do paciente e filtros que compõem por AND: `scope`
-(`ativos|todos`, default `todos`), `status` (por status válido), `q`
-(busca server-side por nome do paciente, número de ocorrência ou prefixo
-do identificador, mínimo 3 caracteres — termos mais curtos ignorados),
-`procedure_type` (dropdown «Tipo de exame» com os tipos do catálogo;
-default todos) e `date_from`/`date_to` (busca por data de inserção). O
-default SEM nenhum filtro explícito SHALL ser **hoje, todos os estados**
-(incluindo `CLEANED`); qualquer filtro explícito é preservado. O `period`
-das métricas permanece independente (hoje/7d/30d/tudo).
-
-Cada card exibe: **nome do paciente** (`—` quando ausente) e **idade**
-(`0 a` válido, omitida quando ausente), **unidade de origem** (quando
-presente), nº de ocorrência, tipos de procedimento declarados, fase do
-fluxo (status e próximo passo), **data/hora de inserção** e o botão
-**[Detalhes]** (rota `dashboard:case_detail`). Casos com status diferente
-de `CLEANED` oferecem o encerramento administrativo a partir do detalhe.
-A listagem é server-side (re-renderização com filtros na query string),
-ordenada por data de criação decrescente e paginada.
+O painel SHALL exibir a lista de casos com identificação do paciente e filtros combináveis por AND: `scope`, `status`, `q`, `group` (7 grupos SUREM), `procedure_type` (14 catalogados + `nao_catalogado`) e `date_from`/`date_to`. O default sem filtros permanece hoje em todos os estados. Os cards exibem grupo declarado (quando presente), procedimentos (com `custom_label` em `nao_catalogado`) e códigos históricos sem omissão silenciosa.
 
 #### Scenario: Lista padrão mostra casos ativos do período
 
@@ -182,6 +167,11 @@ ordenada por data de criação decrescente e paginada.
 - **WHEN** a lista é renderizada
 - **THEN** o card exibe nome, `84 a`, unidade de origem, exames declarados, fase (status + próximo passo), data/hora de inserção e o botão [Detalhes]
 
+#### Scenario: Lista filtra por grupo e procedimento no painel
+
+- **GIVEN** casos de múltiplos grupos e procedimentos no período
+- **WHEN** o gestor filtra por `group=radiointervencao` e `procedure_type=nao_catalogado`
+- **THEN** apenas casos compatíveis são listados, exibindo o nome extraído de cada caso não catalogado
 
 ### Requirement: Detalhe do caso no painel com trilha legível
 

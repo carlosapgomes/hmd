@@ -17,6 +17,7 @@ INR) devem ser colhidos **após a última sessão** — regra de coleta do
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import cast
 
 # Identificadores canônicos das seções de critérios (ordem da fonte).
 SECTION_IDS: tuple[str, ...] = (
@@ -35,6 +36,13 @@ VALID_DOCTOR_SUBTYPES: tuple[str, ...] = ("angio", "neuro", "cardio", "radio")
 
 # Número fechado de procedimentos do HMD (contrato do change 01/P2).
 EXPECTED_PROCEDURE_COUNT = 14
+
+# Tipo não catalogado (grupos-exames-surem, D1): sem seção clínica S1–S8.
+UNCATALOGED_PROCEDURE_TYPE = "nao_catalogado"
+UNCATALOGED_PROCEDURE_LABEL = "Procedimento não catalogado"
+
+# Número fechado de grupos de entrada NIR/SUREM (D1).
+EXPECTED_GROUP_COUNT = 7
 
 
 @dataclass(frozen=True)
@@ -118,6 +126,69 @@ PROCEDURE_PROFILES: tuple[ProcedureProfile, ...] = (
 _PROFILES_BY_TYPE: dict[str, ProcedureProfile] = {
     profile.procedure_type: profile for profile in PROCEDURE_PROFILES
 }
+
+# Perfil do tipo não catalogado (D1/D7): ``criteria_section=None`` em runtime;
+# o cast preserva ``ProcedureProfile.criteria_section: str`` até o slice de
+# policy ampliar o tipo para ``str | None`` sem quebrar ``apps/pipeline/policy.py``.
+UNCATALOGED_PROFILE = ProcedureProfile(
+    procedure_type=UNCATALOGED_PROCEDURE_TYPE,
+    label=UNCATALOGED_PROCEDURE_LABEL,
+    criteria_section=cast(str, None),
+    doctor_subtipo="radio",
+    anesthetic_support=True,
+)
+
+
+@dataclass(frozen=True)
+class ProcedureGroup:
+    """Grupo de entrada NIR/SUREM (7 grupos fechados, D1)."""
+
+    slug: str
+    label: str
+    procedure_types: tuple[str, ...]
+    is_catch_all: bool = False
+
+
+PROCEDURE_GROUPS: tuple[ProcedureGroup, ...] = (
+    ProcedureGroup(
+        slug="cardiologia",
+        label="Cardiologia",
+        procedure_types=("cat_cardiaco", "angio_coronariana"),
+    ),
+    ProcedureGroup(
+        slug="angioplastia_membros",
+        label="Angioplastia de membros",
+        procedure_types=("angio_art_perif", "angio_venosa_central", "angio_fav"),
+    ),
+    ProcedureGroup(
+        slug="arteriografia",
+        label="Arteriografia",
+        procedure_types=("art_perif",),
+    ),
+    ProcedureGroup(
+        slug="filtro_veia_cava",
+        label="Filtro de veia cava",
+        procedure_types=("filtro_cava",),
+    ),
+    ProcedureGroup(
+        slug="implante_permicath",
+        label="Implante de permicath",
+        procedure_types=("permicath",),
+    ),
+    ProcedureGroup(
+        slug="neurointervencao",
+        label="Neurointervenção",
+        procedure_types=("art_cerebral", "angio_carotidas", "neurointerv"),
+    ),
+    ProcedureGroup(
+        slug="radiointervencao",
+        label="Radiointervenção",
+        procedure_types=("flebografia", "dren_biliar", "nefrostomia", UNCATALOGED_PROCEDURE_TYPE),
+        is_catch_all=True,
+    ),
+)
+
+_GROUPS_BY_SLUG: dict[str, ProcedureGroup] = {group.slug: group for group in PROCEDURE_GROUPS}
 
 # Thresholds por seção + tipos que usam cada seção (consultável por seção e,
 # via ``get_criteria_section``/perfis, por tipo).
@@ -209,21 +280,54 @@ CRITERIA_SECTIONS: dict[str, CriteriaSection] = {
 
 
 def get_procedure_profile(procedure_type: str) -> ProcedureProfile:
-    """Resolve o perfil de um tipo do catálogo.
+    """Resolve o perfil de um tipo do catálogo (ou ``nao_catalogado``).
 
     Fail-fast (divergência HMD vs. ats-web): tipo desconhecido levanta
     ``KeyError`` nomeando o tipo — nunca há fallback silencioso.
     """
+    if procedure_type == UNCATALOGED_PROCEDURE_TYPE:
+        return UNCATALOGED_PROFILE
     try:
         return _PROFILES_BY_TYPE[procedure_type]
     except KeyError:
         raise KeyError(f"procedimento fora do catálogo: {procedure_type!r}") from None
 
 
-def get_criteria_section(procedure_type: str) -> CriteriaSection:
-    """Retorna a seção de critérios (com thresholds) usada por um tipo."""
+def get_criteria_section(procedure_type: str) -> CriteriaSection | None:
+    """Retorna a seção de critérios (com thresholds) usada por um tipo, ou ``None``."""
     profile = get_procedure_profile(procedure_type)
+    if profile.criteria_section is None:
+        return None
     return CRITERIA_SECTIONS[profile.criteria_section]
+
+
+def get_procedure_group(slug: str) -> ProcedureGroup:
+    """Resolve um grupo de entrada NIR/SUREM pelo slug (fail-fast)."""
+    try:
+        return _GROUPS_BY_SLUG[slug]
+    except KeyError:
+        raise KeyError(f"grupo fora do catálogo: {slug!r}") from None
+
+
+def group_contains_procedure(group_slug: str, procedure_type: str) -> bool:
+    """Retorna ``True`` se ``procedure_type`` pertence ao grupo ``group_slug``."""
+    return procedure_type in get_procedure_group(group_slug).procedure_types
+
+
+def groups_for_procedure(procedure_type: str) -> tuple[ProcedureGroup, ...]:
+    """Retorna os grupos que contêm ``procedure_type`` na ordem canônica."""
+    return tuple(group for group in PROCEDURE_GROUPS if procedure_type in group.procedure_types)
+
+
+def safe_procedure_label(procedure_type: str, custom_label: str = "") -> str:
+    """Retorna o rótulo legível sem nunca lançar ``KeyError`` para histórico."""
+    cleaned_custom = custom_label.strip()
+    if procedure_type == UNCATALOGED_PROCEDURE_TYPE:
+        return cleaned_custom or UNCATALOGED_PROCEDURE_LABEL
+    try:
+        return get_procedure_profile(procedure_type).label
+    except KeyError:
+        return cleaned_custom or procedure_type
 
 
 def catalog_problems() -> tuple[str, ...]:
@@ -273,5 +377,38 @@ def catalog_problems() -> tuple[str, ...]:
             )
     if set(CRITERIA_SECTIONS) != set(SECTION_IDS):
         problems.append("CRITERIA_SECTIONS deve conter exatamente S1–S8")
+
+    group_slugs = tuple(g.slug for g in PROCEDURE_GROUPS)
+    if len(group_slugs) != EXPECTED_GROUP_COUNT:
+        problems.append(f"esperados {EXPECTED_GROUP_COUNT} grupos, encontrados {len(group_slugs)}")
+    duplicate_groups = sorted({s for s in group_slugs if group_slugs.count(s) > 1})
+    if duplicate_groups:
+        problems.append(f"grupos duplicados: {', '.join(duplicate_groups)}")
+
+    catch_all_groups = [g.slug for g in PROCEDURE_GROUPS if g.is_catch_all]
+    if catch_all_groups != ["radiointervencao"]:
+        problems.append(
+            f"esperado apenas radiointervencao como catch-all, encontrado: {catch_all_groups}"
+        )
+
+    expected_all_types = set(registered) | {UNCATALOGED_PROCEDURE_TYPE}
+    grouped_types: list[str] = []
+    for group in PROCEDURE_GROUPS:
+        grouped_types.extend(group.procedure_types)
+    duplicate_grouped = sorted({t for t in grouped_types if grouped_types.count(t) > 1})
+    if duplicate_grouped:
+        problems.append(f"procedimentos em múltiplos grupos: {', '.join(duplicate_grouped)}")
+    if set(grouped_types) != expected_all_types:
+        missing = sorted(expected_all_types - set(grouped_types))
+        extra = sorted(set(grouped_types) - expected_all_types)
+        problems.append(
+            f"grupos não cobrem exatamente os 14 tipos + nao_catalogado "
+            f"(faltam={missing}, extras={extra})"
+        )
+    if (
+        UNCATALOGED_PROCEDURE_TYPE
+        not in _GROUPS_BY_SLUG.get("radiointervencao", ProcedureGroup("", "", ())).procedure_types
+    ):
+        problems.append("nao_catalogado deve pertencer ao grupo catch-all radiointervencao")
 
     return tuple(problems)

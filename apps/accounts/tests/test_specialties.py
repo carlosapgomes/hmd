@@ -122,6 +122,10 @@ class TestSeedMigration:
         assert set(DoctorSpecialty.objects.values_list("name", flat=True)) == set(EXPECTED_SEED)
 
     def test_seed_recreates_missing_subtype(self) -> None:
+        # Remove vínculos PROTECT do roteamento M:N antes de simular remoção da especialidade.
+        global_apps.get_model("cases", "ProcedureSpecialtyRouting").objects.filter(
+            specialty__name="radio"
+        ).delete()
         DoctorSpecialty.objects.filter(name="radio").delete()
         seed = _migration_seed_fn()
         seed(global_apps, None)

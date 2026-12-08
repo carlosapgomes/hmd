@@ -37,6 +37,34 @@ django-fsm substituído por django-fsm-2 (MIT; API django-fsm preservada — vie
 
 ## Estado atual (execução do roadmap)
 
+**Change `grupos-exames-surem` (6 slices TDD + gate, ARQUIVADA em 2026-12-08)**:
+reorganização da entrada NIR em **7 grupos SUREM** (`cardiologia`, `angioplastia_membros`,
+`arteriografia`, `filtro_veia_cava`, `implante_permicath`, `neurointervencao`,
+`radiointervencao` como catch-all) mantendo os 14 procedimentos clínicos (`S1`–`S8`)
+e adicionando `nao_catalogado` (sem pré-op cadastrado) + roteamento médico **M:N**
+editável no Django Admin (`ProcedureSpecialtyRouting`, com seed inicial 1:1 ajustando
+`angio_carotidas → neuro`, `flebografia → radio` e `nao_catalogado → radio`, além de
+proteção anti-órfão e fallback defensivo para `radio`). S1 `19845cf`: `PROCEDURE_GROUPS`,
+`nao_catalogado`, `Case.declared_group`, `CaseProcedure.custom_label`, `ProcedureSpecialtyRouting`,
+migrations aditivas `0018`/`0019` e Admin M:N. S2 `fe512e5`: `DoctorAccess`, `queue_counters`,
+filas/presenters médicos e `DoctorDecisionForm` consumindo o roteamento M:N com lookup
+defensivo sem `KeyError` para históricos. S3 `eb46694`: upload, reenvio corrigido e filtro
+de «Casos em Processamento» operando nos 7 grupos SUREM. S4 `08888b6`: schemas LLM1 por grupo
+(`AngioFavBlock` opcional em `angioplastia_membros`), detecção de `nao_catalogado` +
+`procedimento_nao_catalogado_nome`, reconciliação por grupo (múltiplos intra-grupo aceitos),
+revisão NIR em 7 grupos e fallback catch-all para `radiointervencao`/`nao_catalogado`.
+S5 `b5d7a70`: 3º estado explícito `sem_recomendacao` em `policy.py` (preservando alertas
+gerais informativos) e `llm2_service.py`, prompts atualizados (33 templates), exibição de
+grupo declarado + `custom_label` + `Sem recomendação` no detalhe médico e `_denial_items`
+seguro. S6 `1747332`: exclusão de `nao_catalogado` em reapresentação/prior-case, filtros
+combinados (`group` + `procedure_type`) no Agendador e Dashboard, quebra por 7 grupos no
+Dashboard e atualização do manual (`templates/accounts/manual.html`). Gate final:
+ruff/format/mypy/Django check/makemigrations limpos, **2977 passed** (`TEST_DB_PORT=55438`).
+Specs promovidas em 7 capacidades (`case-management`, `intake-nir`, `llm-pipeline`,
+`doctor-decision`, `scheduling`, `dashboard`, `case-reappearance`); `openspec validate --specs`
+18/18. **Operação no deploy:** executar `manage.py migrate` (migrations `0018` e `0019`) e
+`manage.py seed_prompts` (33 templates).
+
 **Change `admin-lista-usuarios-nome-completo` (1 slice + gate, ARQUIVADA em 2026-11-25)**:
 lista de usuários do Django admin ganha a coluna calculada «Nome completo»
 (`User.display_name`: nome e sobrenome, com fallback para `username`) logo

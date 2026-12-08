@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, cast
 
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import PROCEDURE_PROFILES, get_procedure_group
 from apps.pipeline.schemas.adapters import normalize_schema_for_response_format
 from apps.pipeline.schemas.base import (
     Llm1AspectClaim,
@@ -73,17 +73,38 @@ _CATALOG_SET = frozenset(_CATALOG_TYPES)
 _LLM1_UNION_NAME = "Llm1CaseArtifact"
 
 
-def build_llm1_schema(types: Sequence[str]) -> type[StrictModel]:
-    """Modelo LLM1 da união para os tipos declarados (R4).
+def build_llm1_schema(group_or_types: str | Sequence[str]) -> type[StrictModel]:
+    """Modelo LLM1 da união para o grupo SUREM ou lista de tipos declarados (R1/R4).
 
-    Base comum + um campo por tipo com bloco específico (nested). Tipos fora
-    do catálogo, duplicatas ou lista vazia → ``ValueError``. Os blocos
-    clínicos profundos vêm dos tipos declarados; o campo
-    ``pedido.procedimentos_solicitados`` continua aceitando qualquer um dos
-    14 tipos (detecção livre no catálogo).
+    Quando recebe um slug de grupo SUREM (``str``):
+    - ``angioplastia_membros`` inclui ``AngioFavBlock`` como opcional/nullable;
+    - ``filtro_veia_cava`` inclui ``FiltroCavaBlock``;
+    - ``implante_permicath`` inclui ``PermicathBlock``;
+    - demais grupos usam apenas ``Llm1CaseBase``.
+
+    Quando recebe ``Sequence[str]`` (casos históricos sem ``declared_group``):
+    mantém o comportamento legado com os blocos específicos dos tipos.
     """
-    validated = _validate_declared_types(types)
-    block_annotations: dict[str, Any] = {
+    if isinstance(group_or_types, str):
+        try:
+            group = get_procedure_group(group_or_types)
+        except KeyError as exc:
+            raise ValueError(str(exc)) from None
+        block_annotations: dict[str, Any] = {}
+        namespace: dict[str, Any] = {"__annotations__": block_annotations}
+        for procedure_type in group.procedure_types:
+            if procedure_type in PROCEDURE_SPECIFIC_BLOCKS:
+                block_cls = PROCEDURE_SPECIFIC_BLOCKS[procedure_type]
+                if group.slug == "angioplastia_membros" and procedure_type == "angio_fav":
+                    block_annotations[procedure_type] = block_cls | None
+                    namespace[procedure_type] = None
+                else:
+                    block_annotations[procedure_type] = block_cls
+        union = type(_LLM1_UNION_NAME, (Llm1CaseBase,), namespace)
+        return cast(type[StrictModel], union)
+
+    validated = _validate_declared_types(group_or_types)
+    block_annotations = {
         procedure_type: PROCEDURE_SPECIFIC_BLOCKS[procedure_type]
         for procedure_type in validated
         if procedure_type in PROCEDURE_SPECIFIC_BLOCKS

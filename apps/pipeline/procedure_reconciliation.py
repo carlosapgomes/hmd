@@ -13,10 +13,18 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    get_procedure_group,
+)
 
 _CATALOG_ORDER: dict[str, int] = {
     profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
+}
+_DETECTABLE_ORDER: dict[str, int] = {
+    **_CATALOG_ORDER,
+    UNCATALOGED_PROCEDURE_TYPE: len(PROCEDURE_PROFILES),
 }
 
 _CLASS_MATCH = "match"
@@ -104,4 +112,65 @@ def reconcile_procedures(
         match=matched,
         missing_declaration=missing,
         not_detected=not_detected,
+    )
+
+
+def _ordered_detectable(procedure_types: Iterable[str]) -> tuple[str, ...]:
+    """Valida contra os 14 catalogados + ``nao_catalogado`` e ordena canonicamente."""
+    seen: set[str] = set()
+    for procedure_type in procedure_types:
+        if procedure_type not in _DETECTABLE_ORDER:
+            raise ValueError(f"procedimento fora do catálogo: {procedure_type!r}")
+        seen.add(procedure_type)
+    return tuple(sorted(seen, key=_DETECTABLE_ORDER.__getitem__))
+
+
+@dataclass(frozen=True)
+class GroupReconciliationResult:
+    """Resultado da reconciliação por grupo SUREM (Slice 004, R2/D6)."""
+
+    declared_group: str
+    detected: tuple[str, ...]
+    in_group: tuple[str, ...]
+    out_of_group: tuple[str, ...]
+
+    @property
+    def has_divergence(self) -> bool:
+        """0 detectados ou qualquer tipo fora do grupo → divergência."""
+        return not self.detected or bool(self.out_of_group)
+
+    def classification(self) -> dict[str, str]:
+        """Mapa ``tipo → classe`` sobre os detectados, ordem canônica."""
+        in_group_set = set(self.in_group)
+        return {
+            procedure_type: (
+                _CLASS_MATCH if procedure_type in in_group_set else _CLASS_MISSING_DECLARATION
+            )
+            for procedure_type in self.detected
+        }
+
+
+def reconcile_group_with_detected(
+    declared_group: str,
+    detected: Iterable[str],
+) -> GroupReconciliationResult:
+    """Reconcilia grupo SUREM declarado com os tipos detectados (R2).
+
+    Compatível (``has_divergence = False``) se ``len(detected) >= 1`` e todos
+    os tipos pertencem a ``declared_group`` (múltiplos intra-grupo passam sem
+    divergência; ``nao_catalogado`` só é compatível com ``radiointervencao``).
+    """
+    try:
+        group = get_procedure_group(declared_group)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from None
+    detected_ordered = _ordered_detectable(detected)
+    allowed = frozenset(group.procedure_types)
+    in_group = tuple(p for p in detected_ordered if p in allowed)
+    out_of_group = tuple(p for p in detected_ordered if p not in allowed)
+    return GroupReconciliationResult(
+        declared_group=declared_group,
+        detected=detected_ordered,
+        in_group=in_group,
+        out_of_group=out_of_group,
     )

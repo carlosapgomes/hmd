@@ -29,8 +29,9 @@ from collections.abc import Iterable
 from apps.accounts.models import User
 from apps.accounts.subtypes import user_doctor_subtypes
 from apps.cases.models import Case
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES, VALID_DOCTOR_SUBTYPES
+from apps.cases.procedure_catalog import VALID_DOCTOR_SUBTYPES
 from apps.cases.procedures import get_declared_procedure_types
+from apps.cases.routing import get_procedures_for_specialties
 
 # Papéis ativos da matriz D2 que chegam a este módulo (guard
 # ``role_required("doctor", "admin")``).
@@ -38,17 +39,6 @@ DOCTOR_ROLE_NAME = "doctor"
 ADMIN_ROLE_NAME = "admin"
 
 _VALID_SUBTYPES_INDEX = {subtype: index for index, subtype in enumerate(VALID_DOCTOR_SUBTYPES)}
-
-# Tipos do catálogo por subtipo do médico (regra médica): médico com subtipos
-# S decide os casos com ≥1 tipo declarado cujo subtipo está em S.
-_TYPES_BY_DOCTOR_SUBTYPE: dict[str, frozenset[str]] = {
-    subtype: frozenset(
-        profile.procedure_type
-        for profile in PROCEDURE_PROFILES
-        if profile.doctor_subtipo == subtype
-    )
-    for subtype in VALID_DOCTOR_SUBTYPES
-}
 
 
 class DoctorAccess:
@@ -76,12 +66,13 @@ class DoctorAccess:
                 self.allowed_types = None
                 self.filterable = VALID_DOCTOR_SUBTYPES
             else:
-                self.allowed_types = frozenset(
-                    procedure_type
-                    for subtype in subtypes
-                    for procedure_type in _TYPES_BY_DOCTOR_SUBTYPE[subtype]
+                self.allowed_types = get_procedures_for_specialties(subtypes)
+                self.filterable = tuple(
+                    sorted(
+                        subtypes,
+                        key=lambda s: _VALID_SUBTYPES_INDEX.get(s, len(_VALID_SUBTYPES_INDEX)),
+                    )
                 )
-                self.filterable = tuple(sorted(subtypes, key=_VALID_SUBTYPES_INDEX.__getitem__))
         else:
             # Fora da matriz (o guard bloqueia antes): nada fica acessível.
             self.allowed_types = frozenset()

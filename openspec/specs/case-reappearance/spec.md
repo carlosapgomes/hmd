@@ -8,7 +8,7 @@ Reconhecer e resolver reapresentações do mesmo pedido, preservando espera, dec
 
 ### Requirement: Identidade explicável do mesmo pedido
 
-O sistema SHALL exigir nome normalizado e conjunto efetivo de procedimentos iguais, mais regulação, CNS válido do paciente ou origem iguais e não vazios. Regulação/CNS dão evidência forte; origem exige conferência. Conflitos impedem automação. A multiplicidade SHALL considerar fortes, fracos e conflitantes nas filas médica e de agendamento; mais de um plausível impede seleção automática.
+O sistema SHALL exigir nome normalizado e conjunto efetivo de procedimentos iguais, mais regulação, CNS válido do paciente ou origem iguais e não vazios. Regulação/CNS dão evidência forte; origem exige conferência. Conflitos e múltiplos candidatos plausíveis impedem automação. Casos cujo conjunto efetivo de procedimentos contenha `nao_catalogado` SHALL ser excluídos do casamento automático de reapresentação e de prior-case, permanecendo independentes.
 
 #### Scenario: Nova regulação com CNS igual
 - **WHEN** chega pedido recente com nome e procedimento iguais e CNS válido igual ao caso na fila, mas regulação diferente
@@ -29,6 +29,17 @@ O sistema SHALL exigir nome normalizado e conjunto efetivo de procedimentos igua
 #### Scenario: CNS conflitante ou múltiplos candidatos
 - **WHEN** regulação coincide mas CNS válidos divergem, ou existem múltiplos candidatos ativos plausíveis
 - **THEN** nenhuma seleção/encerramento automático ocorre e a ambiguidade é apresentada à conferência
+
+#### Scenario: Procedimentos não catalogados não casam automaticamente
+
+- **GIVEN** dois casos do mesmo paciente (mesmo nome e CNS válido) ambos resolvidos como `nao_catalogado`
+- **WHEN** a verificação de reapresentação ou lookup de prior-case executa
+- **THEN** os pedidos permanecem independentes, sem vínculo nem encerramento automático
+
+#### Scenario: Nova regulação com CNS igual para procedimento catalogado
+
+- **WHEN** chega pedido recente com nome e procedimento catalogado iguais e CNS válido igual ao caso na fila, mas regulação diferente
+- **THEN** o par é candidato forte, sem exigir igualdade da regulação
 
 ### Requirement: Idade auxiliar sem obrigatoriedade
 

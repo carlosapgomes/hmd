@@ -33,11 +33,11 @@
           </select>
         </div>
         <div class="col-md-3">
-          <label for="my-cases-procedure-type-select" class="form-label">Filtrar por tipo de procedimento</label>
-          <select name="procedure_type" id="my-cases-procedure-type-select" class="form-select">
-            <option value="">Todos os tipos</option>
-            {% for key, label in procedure_type_options %}
-            <option value="{{ key }}" {% if procedure_type_filter == key %}selected{% endif %}>{{ label }}</option>
+          <label for="my-cases-group-select" class="form-label">Filtrar por grupo de procedimento</label>
+          <select name="group" id="my-cases-group-select" class="form-select">
+            <option value="">Todos os grupos</option>
+            {% for key, label in group_options %}
+            <option value="{{ key }}" {% if group_filter == key %}selected{% endif %}>{{ label }}</option>
             {% endfor %}
           </select>
         </div>

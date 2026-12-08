@@ -36,7 +36,7 @@
     </p>
     <ol class="list-group list-group-numbered mb-3">
       <li class="list-group-item">
-        <strong>NIR</strong> envia o relatório e declara o tipo de procedimento —
+        <strong>NIR</strong> envia o relatório e declara o grupo de procedimento SUREM —
         o caso nasce em <code>NEW</code> e entra em extração
         (<code>PDF_EXTRACTING</code>).
       </li>
@@ -89,8 +89,8 @@
       <li>
         <strong>Enviar relatório</strong> (<em>Enviar relatório</em>): cada PDF é o
         relatório de <strong>um paciente</strong> e vira <strong>um caso</strong>.
-        Envie o lote de PDFs e declare <strong>um único tipo</strong> de
-        procedimento do catálogo, aplicado a todos os relatórios do envio. Arquivo
+        Envie o lote de PDFs e declare <strong>um único grupo SUREM</strong>
+        (dentre os 7 grupos fechados), aplicado a todos os relatórios do envio. Arquivo
         não-PDF ou acima dos limites é rejeitado com erro claro — os arquivos
         válidos do lote seguem e a página de resultado informa quantos casos foram
         criados e quais arquivos foram rejeitados (com o motivo).
@@ -117,9 +117,9 @@
         <strong>Confirmação do procedimento (novos envios)</strong>: nos casos
         criados após a implantação da revisão, a divergência entre declarado e
         detectado só se resolve com <strong>confirmação explícita</strong> no
-        card «Revisão do procedimento» do detalhe — escolha um único tipo do
-        catálogo (manter o atual ou trocar, inclusive por um tipo não
-        detectado), informe a justificativa (1–500 caracteres) e marque a
+        card «Revisão do procedimento» do detalhe — escolha um único grupo
+        SUREM entre os 7 grupos (manter o atual ou trocar), informe a
+        justificativa (1–500 caracteres) e marque a
         leitura do relatório principal. Sem upload novo: a confirmação solicita
         nova extração e análise do mesmo caso, com registro na trilha. A
         liberação simples (bypass) desses casos é recusada; casos anteriores
@@ -195,7 +195,7 @@
         Encerrados</em> (ou pelo detalhe do próprio caso encerrado). O reenvio
         cria um novo caso que percorre o pipeline desde o início, vinculado ao
         original com motivo obrigatório, exatamente 1 PDF do relatório corrigido
-        e o tipo declarado novamente (nunca herdado); quem reenvia passa a ser o
+        e o grupo SUREM declarado novamente (nunca herdado); quem reenvia passa a ser o
         criador do novo caso.
       </li>
     </ul>
@@ -223,9 +223,11 @@
       </li>
       <li>
         <strong>Detalhe re-identificado</strong>: identificação do paciente,
-        histórico/sumário, estrutura extraída, PDF original, alertas da
+        histórico/sumário, grupo informado pelo NIR, estrutura extraída, PDF original, alertas da
         <em>policy</em> com recomendação por procedimento e requisitos gerais
-        acionáveis. Os alertas são consultivos e não bloqueiam a decisão.
+        acionáveis. Para procedimento não catalogado (sem critérios numéricos S1–S8),
+        a policy exibe o selo neutro <strong>Sem recomendação</strong> e mantém
+        os requisitos gerais informativos. Os alertas são consultivos e não bloqueiam a decisão.
       </li>
       <li>
         <strong>Casos prévios (prior-case)</strong>: para cada procedimento com

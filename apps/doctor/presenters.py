@@ -55,18 +55,30 @@ from apps.cases.models import (
     CaseStatus,
     DetectionStatus,
     DoctorDisposition,
+    ProcedureSpecialtyRouting,
 )
-from apps.cases.presentation import _PROFILE_BY_TYPE, _as_list, _as_str, build_structure_sections
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.presentation import _as_list, _as_str, build_structure_sections
+from apps.cases.procedure_catalog import (
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    VALID_DOCTOR_SUBTYPES,
+    get_procedure_group,
+    safe_procedure_label,
+)
 from apps.cases.procedure_review import build_doctor_confirmation_notice
 from apps.cases.reappearance import PRIOR_ORIGIN_LABELS
+from apps.cases.routing import FALLBACK_SPECIALTY
 from apps.pipeline.prior_case import lookup_prior_case_context
 
 # Ordem canônica do catálogo (mesma regra de ``apps/cases/procedures.py``) para
 # as rows detectadas não-declaradas do card de procedimentos; tipo fora do
 # catálogo (buraco documentado de ``bulk_create``) ordena por último.
 _CATALOG_ORDER: dict[str, int] = {
-    profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
+    **{profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)},
+    UNCATALOGED_PROCEDURE_TYPE: len(PROCEDURE_PROFILES),
+}
+_SUBTYPE_INDEX: dict[str, int] = {
+    subtype: index for index, subtype in enumerate(VALID_DOCTOR_SUBTYPES)
 }
 # Rótulo legível da disposição médica atual da row (DoctorDisposition).
 _DISPOSITION_LABELS = dict(DoctorDisposition.choices)
@@ -94,10 +106,12 @@ _CRITERION_LABELS: dict[str, str] = {
 _RECOMMENDATION_LABELS: dict[str, str] = {
     "recomenda_aceitar": "Recomenda aceitar",
     "recomenda_recusar": "Recomenda recusar",
+    "sem_recomendacao": "Sem recomendação",
 }
 _SUGGESTION_LABELS: dict[str, str] = {
     "aceitar": "Aceitar",
     "recusar": "Recusar",
+    "sem_recomendacao": "Sem recomendação",
 }
 _PRIOR_DECISION_LABELS: dict[str, str] = {
     DoctorDisposition.APPROVED: "Aprovado",
@@ -125,9 +139,35 @@ def _lines_as_strs(lines: list[object]) -> list[str]:
 # ── Alertas consultivos + requisitos gerais + agregado ─────────────────────
 
 
-def _procedure_label(procedure_type: str) -> str:
-    profile = _PROFILE_BY_TYPE.get(procedure_type)
-    return profile.label if profile is not None else procedure_type
+def _procedure_label(procedure_type: str, custom_label: str = "") -> str:
+    return safe_procedure_label(procedure_type, custom_label)
+
+
+def _declared_group_label(declared_group: str) -> str:
+    """Rótulo legível do grupo informado pelo NIR (vazio em casos históricos)."""
+    if not declared_group:
+        return ""
+    try:
+        return get_procedure_group(declared_group).label
+    except KeyError:
+        return declared_group
+
+
+def _specialties_label_map(procedure_types: list[str] | tuple[str, ...]) -> dict[str, str]:
+    """Carrega em 1 query o rótulo de especialidades M:N por procedimento."""
+    if not procedure_types:
+        return {}
+    by_type: dict[str, set[str]] = {}
+    for pt, specialty_name in ProcedureSpecialtyRouting.objects.filter(
+        procedure_type__in=procedure_types
+    ).values_list("procedure_type", "specialty__name"):
+        by_type.setdefault(pt, set()).add(specialty_name)
+    result: dict[str, str] = {}
+    for pt in procedure_types:
+        specs = by_type.get(pt) or {FALLBACK_SPECIALTY}
+        ordered = sorted(specs, key=lambda s: (_SUBTYPE_INDEX.get(s, len(_SUBTYPE_INDEX)), s))
+        result[pt] = ", ".join(ordered)
+    return result
 
 
 def _as_str_list(value: object) -> list[str]:
@@ -159,6 +199,8 @@ def _build_advisory(
     *,
     policy: object,
     suggestion_block: object,
+    custom_label: str = "",
+    subtype_label: str = "",
 ) -> dict[str, object]:
     """Card consultivo de um procedimento declarado (policy + LLM2)."""
     policy_dict = policy if isinstance(policy, dict) else {}
@@ -184,11 +226,10 @@ def _build_advisory(
         suggestion = _as_str(suggestion_block.get("suggestion"))
         motivos = _as_str_list(suggestion_block.get("motivos"))
 
-    profile = _PROFILE_BY_TYPE.get(procedure_type)
     return {
         "procedure_type": procedure_type,
-        "label": _procedure_label(procedure_type),
-        "subtype": profile.doctor_subtipo if profile is not None else "",
+        "label": _procedure_label(procedure_type, custom_label),
+        "subtype": subtype_label,
         "section_id": _as_str(policy_dict.get("section_id")),
         "recommendation": recommendation,
         "recommendation_label": _RECOMMENDATION_LABELS.get(recommendation, "Sem recomendação"),
@@ -479,17 +520,18 @@ def build_case_detail_context(case: Case) -> dict[str, object]:
     procedures_suggestions = suggestions.get("procedures")
     procedures_map = procedures_suggestions if isinstance(procedures_suggestions, dict) else {}
 
-    rows_by_type = {row.procedure_type: row for row in rows}
+    all_types = [row.procedure_type for row in rows]
+    specialties_map = _specialties_label_map(all_types)
     declared: list[dict[str, object]] = []
     for procedure_type in declared_types:
-        profile = _PROFILE_BY_TYPE.get(procedure_type)
         row = rows_by_type.get(procedure_type)
         disposition = row.doctor_disposition if row is not None else DoctorDisposition.PENDING
+        custom_label = row.custom_label if row is not None else ""
         declared.append(
             {
                 "procedure_type": procedure_type,
-                "label": _procedure_label(procedure_type),
-                "subtype": profile.doctor_subtipo if profile is not None else "",
+                "label": _procedure_label(procedure_type, custom_label),
+                "subtype": specialties_map.get(procedure_type, FALLBACK_SPECIALTY),
                 "is_declared": True,
                 "detection": row.detection_status if row is not None else DetectionStatus.PENDING,
                 "disposition": disposition,
@@ -507,12 +549,11 @@ def build_case_detail_context(case: Case) -> dict[str, object]:
         key=lambda row: _CATALOG_ORDER.get(row.procedure_type, len(_CATALOG_ORDER)),
     )
     for row in extra_rows:
-        profile = _PROFILE_BY_TYPE.get(row.procedure_type)
         declared.append(
             {
                 "procedure_type": row.procedure_type,
-                "label": _procedure_label(row.procedure_type),
-                "subtype": profile.doctor_subtipo if profile is not None else "",
+                "label": _procedure_label(row.procedure_type, row.custom_label),
+                "subtype": specialties_map.get(row.procedure_type, FALLBACK_SPECIALTY),
                 "is_declared": False,
                 "detection": row.detection_status,
                 "disposition": row.doctor_disposition,
@@ -526,11 +567,14 @@ def build_case_detail_context(case: Case) -> dict[str, object]:
 
     advisories: list[dict[str, object]] = []
     for procedure_type in declared_types:
+        row = rows_by_type.get(procedure_type)
         advisories.append(
             _build_advisory(
                 procedure_type,
                 policy=policies.get(procedure_type),
                 suggestion_block=procedures_map.get(procedure_type),
+                custom_label=row.custom_label if row is not None else "",
+                subtype_label=specialties_map.get(procedure_type, FALLBACK_SPECIALTY),
             )
         )
 
@@ -583,6 +627,8 @@ def build_case_detail_context(case: Case) -> dict[str, object]:
         "status_label": case.get_status_display(),
         "can_decide": case.status == CaseStatus.AWAITING_DOCTOR,
         "identification": identification,
+        "declared_group": case.declared_group,
+        "declared_group_label": _declared_group_label(case.declared_group),
         "declared": declared,
         "summary_text": summary_text,
         "summary_lines": summary_lines,

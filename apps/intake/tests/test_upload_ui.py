@@ -30,11 +30,11 @@ from django.urls import reverse
 
 from apps.accounts.models import User
 from apps.cases.models import Case, CaseStatus
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import PROCEDURE_GROUPS
 from apps.intake.forms import IntakeUploadForm
 
 NIR_ROLE = "nir"
-ANGIO_TYPE = "art_perif"
+ARTERIO_GROUP = "arteriografia"
 
 
 @pytest.fixture(autouse=True)
@@ -60,48 +60,48 @@ def _service_spy(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
 # ── R1: tipo único do lote ────────────────────────────────────────────────
 
 
-def test_form_single_procedure_type_select() -> None:
-    """R1: o tipo é um ``ChoiceField`` único (select canônico — slice 002 do
-    ui-parity-intake-detail, era radio) com as choices do catálogo; o campo
-    múltiplo antigo não existe mais."""
+def test_form_single_declared_group_select() -> None:
+    """R1: o grupo é um ``ChoiceField`` único (select canônico) com os 7 grupos
+    SUREM; os campos antigos ``procedure_type``/``procedure_types`` não existem."""
     form = IntakeUploadForm()
 
-    field = form.fields["procedure_type"]
+    field = form.fields["declared_group"]
     assert isinstance(field, forms.ChoiceField)
     assert isinstance(field.widget, forms.Select)
     assert field.required is True
-    assert "um tipo por envio" in str(field.help_text).lower()
+    assert "um grupo por envio" in str(field.help_text).lower()
+    assert "procedure_type" not in form.fields
     assert "procedure_types" not in form.fields
 
-    rendered = str(form["procedure_type"])
+    rendered = str(form["declared_group"])
     assert "<select" in rendered
     assert 'type="radio"' not in rendered
-    assert rendered.count('name="procedure_type"') == 1
-    assert rendered.count("<option") == len(PROCEDURE_PROFILES) + 1
-    for profile in PROCEDURE_PROFILES:
-        assert f'value="{profile.procedure_type}"' in rendered
-        assert profile.label in rendered
+    assert rendered.count('name="declared_group"') == 1
+    assert rendered.count("<option") == len(PROCEDURE_GROUPS) + 1
+    for group in PROCEDURE_GROUPS:
+        assert f'value="{group.slug}"' in rendered
+        assert group.label in rendered
 
 
-def test_form_requires_type() -> None:
-    """R1: tipo ausente e tipo fora do catálogo são erros de FORMULÁRIO."""
-    missing = IntakeUploadForm(data={"procedure_type": ""})
+def test_form_requires_group() -> None:
+    """R1: grupo ausente e grupo fora dos 7 SUREM são erros de FORMULÁRIO."""
+    missing = IntakeUploadForm(data={"declared_group": ""})
     assert not missing.is_valid()
-    assert "procedure_type" in missing.errors
+    assert "declared_group" in missing.errors
 
-    invalid = IntakeUploadForm(data={"procedure_type": "procedimento_inexistente"})
+    invalid = IntakeUploadForm(data={"declared_group": "grupo_inexistente"})
     assert not invalid.is_valid()
-    assert "procedure_type" in invalid.errors
+    assert "declared_group" in invalid.errors
 
 
 @pytest.mark.django_db
-def test_upload_without_type_never_calls_service(
+def test_upload_without_group_never_calls_service(
     client: Client,
     nir_user: User,
     pdf_factory: Callable[..., SimpleUploadedFile],
     _service_spy: list[dict[str, object]],
 ) -> None:
-    """R1: POST sem tipo re-renderiza o form com erro e NÃO chama o serviço."""
+    """R1: POST sem grupo re-renderiza o form com erro e NÃO chama o serviço."""
     client.force_login(nir_user)
 
     response = client.post(
@@ -112,28 +112,28 @@ def test_upload_without_type_never_calls_service(
     assert response.status_code == 200
     assert _service_spy == []
     assert Case.objects.count() == 0
-    assert "procedure_type" in response.context["form"].errors
+    assert "declared_group" in response.context["form"].errors
 
 
 @pytest.mark.django_db
-def test_upload_with_invalid_type_never_calls_service(
+def test_upload_with_invalid_group_never_calls_service(
     client: Client,
     nir_user: User,
     pdf_factory: Callable[..., SimpleUploadedFile],
     _service_spy: list[dict[str, object]],
 ) -> None:
-    """R1: POST com tipo fora do catálogo também não chega ao serviço."""
+    """R1: POST com grupo fora dos 7 SUREM também não chega ao serviço."""
     client.force_login(nir_user)
 
     response = client.post(
         reverse("intake:home"),
-        {"documents": [pdf_factory()], "procedure_type": "procedimento_inexistente"},
+        {"documents": [pdf_factory()], "declared_group": "grupo_inexistente"},
     )
 
     assert response.status_code == 200
     assert _service_spy == []
     assert Case.objects.count() == 0
-    assert "procedure_type" in response.context["form"].errors
+    assert "declared_group" in response.context["form"].errors
 
 
 # ── R2: hints com os números dos settings ─────────────────────────────────
@@ -253,7 +253,7 @@ def test_upload_batch_result_shows_created_and_errors(
                 pdf_factory(name="foto.jpg", content_type="image/jpeg"),
                 pdf_factory(name="paciente-b.pdf"),
             ],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
         },
     )
 
@@ -282,7 +282,7 @@ def test_upload_batch_all_invalid_shows_zero_created(
         reverse("intake:home"),
         {
             "documents": [pdf_factory(name="foto.jpg", content_type="image/jpeg")],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
         },
     )
 
@@ -310,7 +310,7 @@ def test_upload_single_case_with_errors_shows_result(
                 pdf_factory(name="paciente-a.pdf"),
                 pdf_factory(name="foto.jpg", content_type="image/jpeg"),
             ],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
         },
     )
 
@@ -336,7 +336,7 @@ def test_upload_batch_success_without_errors_shows_result(client: Client, nir_us
 
     response = client.post(
         reverse("intake:home"),
-        {"documents": [pdf1, pdf2], "procedure_type": "art_perif"},
+        {"documents": [pdf1, pdf2], "declared_group": ARTERIO_GROUP},
     )
 
     assert response.status_code == 200
@@ -486,7 +486,7 @@ def test_upload_multi_pdf_with_attachment_is_non_blocking_via_view(
         reverse("intake:home"),
         {
             "documents": [pdf_factory(name="paciente-a.pdf"), pdf_factory(name="paciente-b.pdf")],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
             "attachments": [_attachment_file()],
         },
     )
@@ -513,7 +513,7 @@ def test_upload_single_pdf_with_attachment_needs_no_confirmation(
         reverse("intake:home"),
         {
             "documents": [pdf_factory(name="paciente-a.pdf")],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
             "attachments": [_attachment_file()],
         },
     )
@@ -621,7 +621,7 @@ def test_upload_invalid_attachment_with_single_pdf_aborts(
             reverse("intake:home"),
             {
                 "documents": [pdf_factory(name="paciente-a.pdf")],
-                "procedure_type": ANGIO_TYPE,
+                "declared_group": ARTERIO_GROUP,
                 "attachments": [oversized],
             },
         )
@@ -651,7 +651,7 @@ def test_upload_duplicate_names_processed_per_file(
                 pdf_factory(name="relatorio.pdf"),
                 pdf_factory(name="relatorio.pdf"),
             ],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
         },
     )
 
@@ -680,7 +680,7 @@ def test_corrected_resubmission_with_attachment_needs_no_confirmation(
         url,
         {
             "documents": [pdf_factory(name="corrigido.pdf")],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
             "correction_reason": "laudo ilegível, reenvio com foto do exame",
             "attachments": [_attachment_file()],
         },
@@ -721,7 +721,7 @@ def test_corrected_resubmission_with_invalid_attachment_aborts(
             url,
             {
                 "documents": [pdf_factory(name="corrigido.pdf")],
-                "procedure_type": ANGIO_TYPE,
+                "declared_group": ARTERIO_GROUP,
                 "correction_reason": "laudo ilegível, reenvio com foto do exame",
                 "attachments": [oversized],
             },

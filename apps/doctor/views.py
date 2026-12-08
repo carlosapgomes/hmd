@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Mapping
 from typing import cast
 from urllib.parse import urlencode
 
@@ -90,11 +91,22 @@ from apps.cases.models import (
     CaseDocument,
     CaseStatus,
     DoctorDisposition,
+    ProcedureSpecialtyRouting,
 )
 from apps.cases.navigation import resolve_safe_next_url
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES, VALID_DOCTOR_SUBTYPES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    VALID_DOCTOR_SUBTYPES,
+    safe_procedure_label,
+)
 from apps.cases.procedure_review import has_procedure_review_marker, is_processing_complete
 from apps.cases.procedures import get_declared_procedure_types, record_doctor_procedure_decisions
+from apps.cases.routing import (
+    FALLBACK_SPECIALTY,
+    get_procedures_for_specialties,
+    get_specialties_for_procedure,
+)
 
 from .access import DoctorAccess, can_access_case
 from .forms import DoctorDecisionForm
@@ -164,24 +176,44 @@ LOCK_LOST_MESSAGE = (
 LOCK_TOKEN_MISSING_MESSAGE = "Token de reserva não fornecido."
 CASE_LEAVE_MESSAGE = "Reserva liberada — o caso voltou a ficar disponível na fila."
 
-# Perfil do catálogo por tipo (ordem/rotulo/subtipo dos cards da fila).
-_PROFILE_BY_TYPE = {profile.procedure_type: profile for profile in PROCEDURE_PROFILES}
 # Rótulo legível da disposição médica atual da row (DoctorDisposition) —
 # OLI-003 D8: projetada das rows já pré-carregadas, sem consultar events.
 _DISPOSITION_LABELS = dict(DoctorDisposition.choices)
-# Ordem canônica de exibição dos tipos declarados (registro do catálogo).
+# Ordem canônica de exibição dos tipos declarados (registro do catálogo + nao_catalogado).
 _CATALOG_INDEX: dict[str, int] = {
-    profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
+    **{profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)},
+    UNCATALOGED_PROCEDURE_TYPE: len(PROCEDURE_PROFILES),
 }
-# Tipos do catálogo por subtipo (filtro de subtipo e contagem de pendentes).
-_TYPES_BY_SUBTYPE: dict[str, frozenset[str]] = {
-    subtype: frozenset(
-        profile.procedure_type
-        for profile in PROCEDURE_PROFILES
-        if profile.doctor_subtipo == subtype
-    )
-    for subtype in VALID_DOCTOR_SUBTYPES
+_SUBTYPE_INDEX: dict[str, int] = {
+    subtype: index for index, subtype in enumerate(VALID_DOCTOR_SUBTYPES)
 }
+
+
+def _sort_specialties(specialties: set[str] | frozenset[str]) -> tuple[str, ...]:
+    return tuple(sorted(specialties, key=lambda s: (_SUBTYPE_INDEX.get(s, len(_SUBTYPE_INDEX)), s)))
+
+
+def _load_routing_maps() -> tuple[dict[str, tuple[str, ...]], dict[str, frozenset[str]]]:
+    """Carrega o roteamento M:N uma única vez por request (sem N+1 na fila)."""
+    by_type_sets: dict[str, set[str]] = {}
+    by_specialty_sets: dict[str, set[str]] = {subtype: set() for subtype in VALID_DOCTOR_SUBTYPES}
+    for procedure_type, specialty_name in ProcedureSpecialtyRouting.objects.values_list(
+        "procedure_type", "specialty__name"
+    ):
+        by_type_sets.setdefault(procedure_type, set()).add(specialty_name)
+        by_specialty_sets.setdefault(specialty_name, set()).add(procedure_type)
+
+    # Coerência com fallback defensivo: tipo conhecido sem vínculo cai em ``radio``.
+    for procedure_type in _CATALOG_INDEX:
+        if procedure_type not in by_type_sets:
+            by_type_sets[procedure_type] = {FALLBACK_SPECIALTY}
+            by_specialty_sets.setdefault(FALLBACK_SPECIALTY, set()).add(procedure_type)
+
+    specialties_by_type = {
+        procedure_type: _sort_specialties(specs) for procedure_type, specs in by_type_sets.items()
+    }
+    types_by_subtype = {subtype: frozenset(types) for subtype, types in by_specialty_sets.items()}
+    return specialties_by_type, types_by_subtype
 
 
 def _require_user(request: HttpRequest) -> User:
@@ -197,6 +229,7 @@ def _accessible_cases(
     statuses: tuple[CaseStatus, ...],
     access: DoctorAccess,
     subtype: str,
+    types_by_subtype: Mapping[str, frozenset[str]] | None = None,
 ) -> QuerySet[Case]:
     """Casos da fila visíveis ao papel ativo (matriz D2) + filtro de subtipo.
 
@@ -213,9 +246,14 @@ def _accessible_cases(
             procedures__procedure_type__in=allowed_types,
         ).distinct()
     if subtype:
+        subtype_types = (
+            types_by_subtype.get(subtype, frozenset())
+            if types_by_subtype is not None
+            else get_procedures_for_specialties((subtype,))
+        )
         cases = cases.filter(
             procedures__declared_by_nir=True,
-            procedures__procedure_type__in=_TYPES_BY_SUBTYPE[subtype],
+            procedures__procedure_type__in=subtype_types,
         ).distinct()
     return (
         cases.order_by(
@@ -233,6 +271,7 @@ def _decided_today_cases(
     *,
     access: DoctorAccess,
     subtype: str,
+    types_by_subtype: Mapping[str, frozenset[str]] | None = None,
 ) -> QuerySet[Case]:
     """Casos da aba «Decididos Hoje» (visibilidade-por-equipe slice 005, R1).
 
@@ -260,9 +299,14 @@ def _decided_today_cases(
             procedures__procedure_type__in=allowed_types,
         ).distinct()
     if subtype:
+        subtype_types = (
+            types_by_subtype.get(subtype, frozenset())
+            if types_by_subtype is not None
+            else get_procedures_for_specialties((subtype,))
+        )
         cases = cases.filter(
             procedures__declared_by_nir=True,
-            procedures__procedure_type__in=_TYPES_BY_SUBTYPE[subtype],
+            procedures__procedure_type__in=subtype_types,
         ).distinct()
     return (
         cases.order_by("-doctor_decided_at", "created_at", "case_id")
@@ -311,7 +355,10 @@ def _declared_types_of_case(case: Case) -> tuple[str, ...]:
 
 
 def _pending_counts_by_subtype(
-    access: DoctorAccess, subtype_options: tuple[str, ...]
+    access: DoctorAccess,
+    subtype_options: tuple[str, ...],
+    *,
+    types_by_subtype: Mapping[str, frozenset[str]] | None = None,
 ) -> dict[str, int]:
     """Contagem de casos ``AWAITING_DOCTOR`` acessíveis por subtipo (R5/D5).
 
@@ -328,10 +375,15 @@ def _pending_counts_by_subtype(
         ).distinct()
     counts: dict[str, int] = {}
     for subtype in subtype_options:
+        subtype_types = (
+            types_by_subtype.get(subtype, frozenset())
+            if types_by_subtype is not None
+            else get_procedures_for_specialties((subtype,))
+        )
         counts[subtype] = (
             awaiting.filter(
                 procedures__declared_by_nir=True,
-                procedures__procedure_type__in=_TYPES_BY_SUBTYPE[subtype],
+                procedures__procedure_type__in=subtype_types,
             )
             .values("case_id")
             .distinct()
@@ -340,25 +392,36 @@ def _pending_counts_by_subtype(
     return counts
 
 
-def _queue_item(case: Case, *, user: User, include_decider: bool = False) -> dict[str, object]:
-    """Item de card da fila: campos de exibição + tipos declarados por subtipo.
+def _queue_item(
+    case: Case,
+    *,
+    user: User,
+    include_decider: bool = False,
+    specialties_by_type: Mapping[str, tuple[str, ...]] | None = None,
+) -> dict[str, object]:
+    """Item de card da fila: campos de exibição + tipos declarados por especialidade.
 
     Os tipos saem das rows já pré-carregadas (``prefetch_related``),
     declaradas pelo NIR, na ordem canônica do catálogo; cada tipo leva o label
-    e o ``doctor_subtipo`` (badge no template). OLI-003 D8: cada tipo leva
-    também a disposição (``doctor_disposition`` + rótulo) e o instante da
-    decisão (``doctor_decided_at``) da própria row — sem consultar
-    ``decision_event``/trilha/presenter por card, sem N+1. O estado de
-    reserva (D2) entra em ``lock`` para o card escolher a ação
-    (Avaliar/Continuar/Reservado). Com ``include_decider`` (aba decididos da
-    especialidade, slice 005 R3), o nome legível do decisor entra em
-    ``decided_by_display`` — lido do ``select_related("doctor_decided_by")``
-    da query da aba, sem query por card; nas demais abas o campo fica vazio
-    sem tocar o banco.
+    seguro (``safe_procedure_label`` com ``custom_label``) e as especialidades
+    do roteamento M:N vigente. OLI-003 D8: cada tipo leva também a disposição e
+    o instante da decisão da própria row.
     """
     rows = [row for row in case.procedures.all() if row.declared_by_nir]
-    rows.sort(key=lambda row: _CATALOG_INDEX[row.procedure_type])
+    rows.sort(
+        key=lambda row: (
+            _CATALOG_INDEX.get(row.procedure_type, len(_CATALOG_INDEX)),
+            row.procedure_type,
+        )
+    )
     decider = case.doctor_decided_by if include_decider else None
+
+    def _row_specialties(procedure_type: str) -> tuple[str, ...]:
+        if specialties_by_type is not None:
+            return specialties_by_type.get(procedure_type, (FALLBACK_SPECIALTY,))
+        return _sort_specialties(get_specialties_for_procedure(procedure_type))
+
+    row_specialties = [_row_specialties(row.procedure_type) for row in rows]
     return {
         "case_id": case.case_id,
         "waiting_since": case.effective_wait_started_at,
@@ -376,21 +439,19 @@ def _queue_item(case: Case, *, user: User, include_decider: bool = False) -> dic
         "lock": compute_lock_display(case, user),
         "procedures": [
             {
-                "label": _PROFILE_BY_TYPE[row.procedure_type].label,
-                "subtype": _PROFILE_BY_TYPE[row.procedure_type].doctor_subtipo,
+                "label": safe_procedure_label(row.procedure_type, row.custom_label),
+                "subtype": ", ".join(specs),
                 "disposition": row.doctor_disposition,
                 "disposition_label": _DISPOSITION_LABELS.get(
                     row.doctor_disposition, row.doctor_disposition
                 ),
                 "decided_at": row.doctor_decided_at,
             }
-            for row in rows
+            for row, specs in zip(rows, row_specialties, strict=True)
         ],
-        # Subtipos declarados (sem duplicar, ordem canônica) — o filtro
+        # Especialidades declaradas (sem duplicar, ordem canônica) — o filtro
         # client-side de exame só refina dentro do escopo server (D3).
-        "subtypes": list(
-            dict.fromkeys(_PROFILE_BY_TYPE[row.procedure_type].doctor_subtipo for row in rows)
-        ),
+        "subtypes": list(dict.fromkeys(spec for specs in row_specialties for spec in specs)),
     }
 
 
@@ -407,6 +468,7 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
     # Fatos do usuário por papel ativo computados 1× por request (P2):
     # reutilizados no filtro SQL, nas contagens e no re-check por card.
     access = DoctorAccess(user, active_role=active_role)
+    specialties_by_type, types_by_subtype = _load_routing_maps()
 
     tab = request.GET.get("tab", "aguardando")
     if tab not in TAB_STATUSES:
@@ -416,9 +478,16 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
     subtype = requested_subtype if requested_subtype in subtype_options else ""
 
     if tab == "decididos":
-        cases = _decided_today_cases(access=access, subtype=subtype)
+        cases = _decided_today_cases(
+            access=access, subtype=subtype, types_by_subtype=types_by_subtype
+        )
     else:
-        cases = _accessible_cases(statuses=TAB_STATUSES[tab], access=access, subtype=subtype)
+        cases = _accessible_cases(
+            statuses=TAB_STATUSES[tab],
+            access=access,
+            subtype=subtype,
+            types_by_subtype=types_by_subtype,
+        )
     if tab == "aguardando":
         # Expiração LAZY das reservas vencidas (D2/R8) antes de montar a fila:
         # sem isso uma aba abandonada bloquearia o card de outro médico até a
@@ -429,11 +498,18 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
     # SQL — tipos declarados derivados das rows já pré-carregadas, sem query
     # por card (P2).
     items = [
-        _queue_item(case, user=user, include_decider=(tab == "decididos"))
+        _queue_item(
+            case,
+            user=user,
+            include_decider=(tab == "decididos"),
+            specialties_by_type=specialties_by_type,
+        )
         for case in page.object_list
         if access.allows_declared_types(_declared_types_of_case(case))
     ]
-    pending_counts = _pending_counts_by_subtype(access, subtype_options)
+    pending_counts = _pending_counts_by_subtype(
+        access, subtype_options, types_by_subtype=types_by_subtype
+    )
     # OLI-001 D6: opções do filtro server-side já projetadas — em
     # ``aguardando`` cada opção carrega a contagem de pendentes; em
     # ``decididos`` o template ignora a contagem.

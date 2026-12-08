@@ -2760,3 +2760,154 @@ def test_detail_renders_event_trail_collapsed_with_creation_and_decision(
         "sugestao oculta",
     ):
         assert secret not in body
+
+
+# ── Slice 006 (grupos-exames-surem): filtros combinados e nao_catalogado ──
+
+
+@pytest.mark.django_db
+def test_queue_combined_group_and_procedure_type_filter(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+) -> None:
+    """R2 (slice 006): fila pendente aceita ?group= e ?procedure_type= combináveis por AND."""
+    from apps.cases.models import DoctorDisposition
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    scheduler = user_factory("agendador-filtro-grupo", (SCHEDULER_ROLE,))
+    _login(client, scheduler, SCHEDULER_ROLE)
+
+    case_cat = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.SCHEDULER_REQUESTED,
+        patient_name="Paciente Cat",
+        agency_record_number="GRP-001",
+        declared_group="cardiologia",
+    )
+    CaseProcedure.objects.create(
+        case=case_cat,
+        procedure_type="cat_cardiaco",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.APPROVED,
+    )
+
+    case_angio = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.SCHEDULER_REQUESTED,
+        patient_name="Paciente Angio",
+        agency_record_number="GRP-002",
+        declared_group="cardiologia",
+    )
+    CaseProcedure.objects.create(
+        case=case_angio,
+        procedure_type="angio_coronariana",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.APPROVED,
+    )
+
+    case_uncat = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.SCHEDULER_REQUESTED,
+        patient_name="Paciente Uncat",
+        agency_record_number="GRP-003",
+        declared_group="radiointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=case_uncat,
+        procedure_type=UNCATALOGED_PROCEDURE_TYPE,
+        custom_label="Biópsia hepática",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.APPROVED,
+    )
+
+    # Filtro por grupo cardiologia: lista Cat e Angio, exclui Uncat.
+    resp_group = client.get(reverse("scheduler:queue"), {"group": "cardiologia"})
+    assert resp_group.status_code == 200
+    body_group = resp_group.content.decode()
+    assert "Paciente Cat" in body_group
+    assert "Paciente Angio" in body_group
+    assert "Paciente Uncat" not in body_group
+
+    # Refinamento combinado group + procedure_type: apenas Cat.
+    resp_combo = client.get(
+        reverse("scheduler:queue"),
+        {"group": "cardiologia", "procedure_type": "cat_cardiaco"},
+    )
+    assert resp_combo.status_code == 200
+    body_combo = resp_combo.content.decode()
+    assert "Paciente Cat" in body_combo
+    assert "Paciente Angio" not in body_combo
+    assert "Paciente Uncat" not in body_combo
+
+    # Partial também aplica ambos os filtros.
+    resp_partial = client.get(
+        reverse("scheduler:queue_partial"),
+        {
+            "tab": "aguardando",
+            "group": "radiointervencao",
+            "procedure_type": UNCATALOGED_PROCEDURE_TYPE,
+        },
+    )
+    assert resp_partial.status_code == 200
+    body_partial = resp_partial.content.decode()
+    assert "Paciente Uncat" in body_partial
+    assert "Biópsia hepática" in body_partial
+    assert "Paciente Cat" not in body_partial
+
+    # Grupo inválido é ignorado sem erro.
+    resp_invalid = client.get(reverse("scheduler:queue"), {"group": "inexistente"})
+    assert resp_invalid.status_code == 200
+    assert "Paciente Cat" in resp_invalid.content.decode()
+
+
+@pytest.mark.django_db
+def test_queue_and_detail_support_uncataloged_and_historical_codes(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+) -> None:
+    """R2 (slice 006): cards e detalhe exibem custom_label, grupo e códigos históricos sem KeyError."""
+    from apps.cases.models import DoctorDisposition
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    scheduler = user_factory("agendador-uncat-detalhe", (SCHEDULER_ROLE,))
+    _login(client, scheduler, SCHEDULER_ROLE)
+
+    case_uncat = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.SCHEDULER_REQUESTED,
+        patient_name="Paciente Drenagem",
+        agency_record_number="UNC-100",
+        declared_group="radiointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=case_uncat,
+        procedure_type=UNCATALOGED_PROCEDURE_TYPE,
+        custom_label="Drenagem de abscesso",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.APPROVED,
+    )
+    CaseProcedure.objects.bulk_create(
+        [
+            CaseProcedure(
+                case=case_uncat,
+                procedure_type="codigo_legado_old",
+                declared_by_nir=True,
+                doctor_disposition=DoctorDisposition.APPROVED,
+            )
+        ]
+    )
+
+    queue_resp = client.get(reverse("scheduler:queue"))
+    assert queue_resp.status_code == 200
+    queue_body = queue_resp.content.decode()
+    assert "Drenagem de abscesso" in queue_body
+    assert "codigo_legado_old" in queue_body
+
+    detail_resp = client.get(reverse("scheduler:case_detail", args=[case_uncat.case_id]))
+    assert detail_resp.status_code == 200
+    detail_body = detail_resp.content.decode()
+    assert "Drenagem de abscesso" in detail_body
+    assert "codigo_legado_old" in detail_body
+    assert "Radiointervenção" in detail_body

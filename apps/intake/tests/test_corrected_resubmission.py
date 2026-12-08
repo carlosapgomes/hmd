@@ -41,10 +41,12 @@ NIR_ROLE = "nir"
 DOCTOR_ROLE = "doctor"
 SYSTEM_ROLE = "system"
 
-# Tipos representativos do catálogo (mesmos dos testes 001–003).
+# Grupos e tipos representativos do catálogo.
 ANGIO_TYPE = "art_perif"
 CARDIO_TYPE = "cat_cardiaco"
 RADIO_TYPE = "nefrostomia"
+ARTERIO_GROUP = "arteriografia"
+RADIO_GROUP = "radiointervencao"
 ANGIO_LABEL = "Arteriografia periférica"
 
 REASON = "laudo com dados divergentes do exame original"
@@ -183,7 +185,7 @@ def test_resubmission_creates_linked_case(
         user=nir_user,
         role=NIR_ROLE,
         file=uploaded,
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
         correction_reason=REASON,
     )
 
@@ -194,10 +196,11 @@ def test_resubmission_creates_linked_case(
     assert new_case.corrects_case_id == original.case_id
     assert new_case.correction_reason == REASON
     assert new_case.correction_created_by == nir_user
-    # Documento único do novo caso (1 PDF por caso).
+    # Documento único do novo caso (1 PDF por caso) + grupo declarado sem CaseProcedure artificial.
     assert [document.original_filename for document in new_case.documents.all()] == [uploaded.name]
     assert new_case.documents.count() == 1
-    assert _declared_types(new_case) == {ANGIO_TYPE}
+    assert new_case.declared_group == ARTERIO_GROUP
+    assert CaseProcedure.objects.filter(case=new_case).count() == 0
 
 
 @pytest.mark.django_db
@@ -218,7 +221,7 @@ def test_resubmission_events_both_cases(
         user=nir_user,
         role=NIR_ROLE,
         file=_resubmit_file(pdf_factory),
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
         correction_reason=REASON,
     )
 
@@ -317,7 +320,7 @@ def test_resubmission_enqueues_pdf_processing(
         user=nir_user,
         role=NIR_ROLE,
         file=_resubmit_file(pdf_factory),
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
         correction_reason=REASON,
     )
 
@@ -345,7 +348,7 @@ def test_resubmission_reason_required(
             user=nir_user,
             role=NIR_ROLE,
             file=_resubmit_file(pdf_factory),
-            procedure_type=ANGIO_TYPE,
+            declared_group=ARTERIO_GROUP,
             correction_reason=reason,
         )
 
@@ -368,7 +371,7 @@ def test_resubmission_original_not_cleaned(
             user=nir_user,
             role=NIR_ROLE,
             file=_resubmit_file(pdf_factory),
-            procedure_type=ANGIO_TYPE,
+            declared_group=ARTERIO_GROUP,
             correction_reason=REASON,
         )
 
@@ -396,7 +399,7 @@ def test_resubmission_non_creator_allowed(
         user=nir_user,
         role=NIR_ROLE,
         file=_resubmit_file(pdf_factory),
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
         correction_reason=REASON,
     )
 
@@ -427,7 +430,7 @@ def test_resubmission_invalid_batch_rejected(
             user=nir_user,
             role=NIR_ROLE,
             file=pdf_factory(name="foto.jpg", content_type="image/jpeg"),
-            procedure_type=ANGIO_TYPE,
+            declared_group=ARTERIO_GROUP,
             correction_reason=REASON,
         )
 
@@ -453,16 +456,16 @@ def test_resubmission_types_validated(
             user=nir_user,
             role=NIR_ROLE,
             file=_resubmit_file(pdf_factory),
-            procedure_type="procedimento_inexistente",
+            declared_group="grupo_inexistente",
             correction_reason=REASON,
         )
-    with pytest.raises(ValueError, match="único tipo"):
+    with pytest.raises(ValueError, match="único grupo"):
         create_corrected_resubmission(
             original_case=original,
             user=nir_user,
             role=NIR_ROLE,
             file=_resubmit_file(pdf_factory),
-            procedure_type="",
+            declared_group="",
             correction_reason=REASON,
         )
 
@@ -491,13 +494,13 @@ def test_resubmission_types_explicit(
         user=nir_user,
         role=NIR_ROLE,
         file=_resubmit_file(pdf_factory),
-        procedure_type=RADIO_TYPE,
+        declared_group=RADIO_GROUP,
         correction_reason=REASON,
     )
 
-    assert _declared_types(new_case) == {RADIO_TYPE}
+    assert new_case.declared_group == RADIO_GROUP
+    assert CaseProcedure.objects.filter(case=new_case).count() == 0
     assert _declared_types(original) == {ANGIO_TYPE, CARDIO_TYPE}
-    assert len(new_case.procedures.filter(declared_by_nir=True)) == 1
 
 
 # ── Regressão: create_case_with_documents puro (change 04) ────────────────
@@ -514,7 +517,7 @@ def test_create_case_with_documents_pure_no_correction(
         user=nir_user,
         role=NIR_ROLE,
         file=_resubmit_file(pdf_factory),
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
     )
 
     assert case.corrects_case_id is None
@@ -643,8 +646,8 @@ def test_resubmit_view_flow(
     assert response.status_code == 200
     body = response.content.decode()
     assert 'name="documents"' in body
-    assert ANGIO_LABEL in body
-    assert 'value="art_perif"' in body
+    assert "Arteriografia" in body
+    assert 'value="arteriografia"' in body
     assert 'name="correction_reason"' in body
     assert 'enctype="multipart/form-data"' in body
 
@@ -654,7 +657,7 @@ def test_resubmit_view_flow(
         resubmit_url,
         {
             "documents": [pdf_factory()],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
             "correction_reason": REASON,
         },
     )
@@ -676,7 +679,8 @@ def test_resubmit_view_flow(
     assert new_case.corrects_case_id == original.case_id
     assert new_case.correction_reason == REASON
     assert new_case.documents.count() == 1
-    assert _declared_types(new_case) == {ANGIO_TYPE}
+    assert new_case.declared_group == ARTERIO_GROUP
+    assert CaseProcedure.objects.filter(case=new_case).count() == 0
 
     original.refresh_from_db()
     assert original.status == CaseStatus.CLEANED
@@ -706,7 +710,7 @@ def test_resubmit_view_validation_errors_rerender(
         resubmit_url,
         {
             "documents": [pdf_factory()],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
             "correction_reason": "  ",
         },
     )
@@ -720,7 +724,7 @@ def test_resubmit_view_validation_errors_rerender(
         resubmit_url,
         {
             "documents": [pdf_factory(name="foto.jpg", content_type="image/jpeg")],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
             "correction_reason": REASON,
         },
     )
@@ -734,7 +738,7 @@ def test_resubmit_view_validation_errors_rerender(
         resubmit_url,
         {
             "documents": [pdf_factory(), pdf_factory()],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
             "correction_reason": REASON,
         },
     )
@@ -762,7 +766,7 @@ def test_original_lists_corrections(
         user=nir_user,
         role=NIR_ROLE,
         file=_resubmit_file(pdf_factory),
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
         correction_reason=first_reason,
     )
     second = create_corrected_resubmission(
@@ -814,10 +818,11 @@ def test_corrected_form_inherits_single_type_and_attachments() -> None:
     sob as mesmas regras."""
     form = CorrectedResubmissionForm()
 
-    field = form.fields["procedure_type"]
+    field = form.fields["declared_group"]
     assert isinstance(field, forms.ChoiceField)
     assert isinstance(field.widget, forms.Select)
     assert field.required is True
+    assert "procedure_type" not in form.fields
     assert "procedure_types" not in form.fields
 
     attachments_help = str(form.fields["attachments"].help_text)
@@ -843,7 +848,7 @@ def test_resubmit_page_renders_single_pdf_hints(
     assert response.status_code == 200
     body = response.content.decode()
     assert CORRECTED_DOCUMENTS_HINT in body
-    assert 'name="procedure_type"' in body
+    assert 'name="declared_group"' in body
     assert 'type="radio"' not in body
     assert "Anexos de evidência" in body
     assert BATCH_DOCUMENTS_HINT not in body
@@ -905,7 +910,7 @@ def test_resubmit_flash_uses_disambiguated_reference(
         reverse("intake:case_resubmit", args=[original.case_id]),
         {
             "documents": [_resubmit_file(pdf_factory)],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
             "correction_reason": REASON,
         },
     )

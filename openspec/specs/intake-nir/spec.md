@@ -8,7 +8,7 @@ Porta de entrada de casos do HMD: o NIR envia os PDFs do relatório de regulaç�
 
 ### Requirement: Envio em lote: um PDF por caso, tipo único
 
-O NIR (papel ativo `nir`) SHALL enviar de 1 a N arquivos PDF num único envio, onde cada PDF é o relatório de um paciente e vira um caso independente. Cada caso SHALL nascer atomicamente (caso em `NEW`, exatamente 1 documento, declaração do único tipo do lote e eventos juntos ou nada). O tipo de procedimento SHALL ser único por envio/lote (validado contra o catálogo; múltiplos tipos não são permitidos). O lote SHALL respeitar limites configurados de contagem de arquivos, tamanho por arquivo e tamanho total, rejeitados com erro claro antes de qualquer persistência. Falhas por arquivo (não-PDF, tamanho) SHALL rejeitar apenas aquele arquivo: os válidos viram casos e o resultado lista os casos criados e os erros por arquivo; exceção de persistência num caso do lote SHALL resultar em erro por arquivo, preservando os casos já criados. Anexos seguem a regra da spec `attachments` (somente com exatamente 1 PDF; no lote multi-PDF com anexos enviados, os casos são criados sem anexos e o erro informa a restrição). O envio com exatamente 1 PDF e anexo inválido SHALL abortar todo o envio (nada criado).
+O NIR (papel ativo `nir`) SHALL enviar de 1 a N arquivos PDF num único envio, onde cada PDF vira um caso independente em criação atômica (caso em `NEW`, 1 documento, `declared_group` único do lote e eventos). O grupo de entrada SHALL ser único por lote (1 dentre os 7 grupos SUREM; múltiplos grupos não são permitidos). Limites de lote, falhas por arquivo e regras de anexos (permitidos apenas com exatamente 1 PDF; anexo inválido aborta envio único) SHALL ser preservados.
 
 #### Scenario: Lote de dois PDFs cria dois casos independentes
 
@@ -51,6 +51,18 @@ O NIR (papel ativo `nir`) SHALL enviar de 1 a N arquivos PDF num único envio, o
 - **GIVEN** um lote em que o 2º arquivo falha na persistência após o 1º caso já criado
 - **WHEN** o envio é processado
 - **THEN** o 1º caso permanece criado e íntegro e o resultado lista o erro do 2º arquivo
+
+#### Scenario: Lote de dois PDFs cria dois casos com grupo declarado
+
+- **GIVEN** um usuário com papel ativo `nir`
+- **WHEN** envia 2 PDFs válidos declarando o grupo `cardiologia`
+- **THEN** dois casos independentes nascem em `NEW`, cada um com 1 documento e `declared_group="cardiologia"`
+
+#### Scenario: Grupo inválido ou ausente rejeita o lote inteiro
+
+- **GIVEN** um envio sem grupo ou com código fora dos 7 grupos SUREM
+- **WHEN** o envio é submetido
+- **THEN** nenhum caso é criado e o erro informa a restrição de grupo único válido
 
 ### Requirement: Extração assíncrona no cluster pdf
 
@@ -196,11 +208,10 @@ O NIR SHALL conseguir revisar casos retidos pelo gate na tela de detalhe. Para r
 - **GIVEN** um caso retido criado por outro usuário NIR
 - **WHEN** um NIR diferente abre o detalhe e aciona liberar ou reenviar
 - **THEN** a ação é executada normalmente, com o NIR operador como ator do evento
+
 ### Requirement: Meus casos e detalhe do NIR
 
-O NIR SHALL ver, numa lista «Casos em Processamento» (antiga «Meus Casos»), os casos **ativos** (tudo exceto `CLEANED`) **de qualquer criador — o NIR atua como equipe sobre toda a fila de regulação** —, com status, tipos declarados, indicador de retenção pelo gate e a identificação do paciente (nome e idade quando presentes); o detalhe de um caso SHALL exibir a identificação do paciente (nome e idade, padrão da lista) num card «Identificação do paciente» com badge de status no header, além de documentos (com visualização do PDF), comunicações e a **trilha de eventos** em card collapsible «Trilha de eventos» ao final do detalhe — a mesma trilha do painel (paridade total de auditoria): cada evento com rótulo legível, badge por categoria, ator com papel em português e data/hora, card fechado por padrão; caso `FAILED` mantém o badge de erro «Falha no processamento» e o motivo técnico permanece fora da exibição. Qualquer usuário com papel ativo `nir` acessa o detalhe e as ações de leitura/operação (PDF de relatório e anexos, gate, confirmação de procedimento, ciência) de casos criados por qualquer criador — o guard é de papel; usuários sem papel ativo `nir` continuam barrados. Os cards NÃO exibem o uid completo do caso — a única exceção é o sufixo curto de desambiguação (`· <8 chars>`), exibido apenas no cenário de nº duplicado descrito abaixo. Toda referência textual a um caso no âmbito do NIR — `<title>`, breadcrumb, cabeçalho do detalhe, mensagens flash e alerta de lote — SHALL usar a **referência humana**: nº de ocorrência com fallback `uid <8 primeiros chars>` (padrão do painel); o uid completo NÃO é exibido em texto visível (permanece apenas como chave das URLs). A linha rotulada «Nº de ocorrência» dos cards mantém `—` quando o nº está ausente (decisão vigente de `queues-remove-uid`: card sem nº fica apenas com a identificação do paciente) — o fallback em `uid <8 chars>` aplica-se a referências (títulos, breadcrumbs, cabeçalho do detalhe, mensagens), não a essa linha rotulada. Onde dois casos compartilham o mesmo nº (reenvio corrigido cria caso novo), a referência SHALL ser desambiguada com sufixo curto (`nº · <8 chars>`): link de «Reenvios corrigidos» no detalhe, página «Reenviar corrigido», flash do novo caso e cards da lista quando ela contém nº duplicado. O detalhe exibe TODAS as rows de procedimento do caso com a origem («Declarado» NIR / «Detectado na extração») e o status de detecção após a reconciliação; no card de revisão por divergência, o resumo declarados × detectados acompanha a confirmação explícita nos novos envios e a liberação no contrato histórico.
-
-A lista terá página e lista na largura do header, **sem navegação Ativos/Encerrados** (o parâmetro `?tab` legado, incluindo `closed`, cai na default segura de ativos, preservando filtros), filtros server-side preservados, contagem neutra e cards compactos em quatro regiões no desktop (4/3/3/2), sem alerta de espera ou resumo redundante. O partial e os contadores de ativos são preservados.
+O NIR SHALL ver em «Casos em Processamento» os casos ativos (exceto `CLEANED`) de qualquer criador da equipe, com status, grupo declarado, procedimentos identificados (incluindo nome extraído de `nao_catalogado`), indicador de retenção e identificação do paciente. O filtro server-side de tipo/grupo na lista SHALL operar pelos 7 grupos SUREM (com suporte a busca, status e partial). Detalhe, visualização de PDFs/anexos, referências humanas sem uid completo, desambiguação de nº duplicado e trilha de eventos compartilhada SHALL ser preservados.
 
 #### Scenario: Lista mostra apenas casos do próprio NIR
 - **GIVEN** casos ativos criados por dois usuários NIR diferentes
@@ -316,9 +327,28 @@ A lista terá página e lista na largura do header, **sem navegação Ativos/Enc
 - **GIVEN** um card com nome longo, múltiplos procedimentos e ação
 - **WHEN** a lista é exibida em viewport de 390 px
 - **THEN** as regiões empilham, badges quebram linha, «Ver detalhes» ocupa a largura disponível com alvo mínimo de 44 px e não há overflow horizontal
+
+#### Scenario: Lista mostra casos da equipe com grupo e identificação
+
+- **GIVEN** casos ativos criados por dois usuários NIR diferentes
+- **WHEN** qualquer um deles abre «Casos em Processamento»
+- **THEN** vê todos os casos ativos da equipe com grupo declarado, status e identificação do paciente
+
+#### Scenario: Filtro por grupo SUREM compõe por AND
+
+- **GIVEN** casos ativos com grupos distintos
+- **WHEN** o NIR filtra por nº (≥3 chars), status e grupo `neurointervencao`
+- **THEN** apenas os casos que atendem a todos os critérios são listados em página cheia e partial
+
+#### Scenario: Detalhe retido por divergência exibe grupo declarado e detectados
+
+- **GIVEN** um caso retido em `LLM_EXTRACTING` por divergência entre grupo declarado e procedimentos detectados
+- **WHEN** o NIR abre o detalhe
+- **THEN** vê o grupo declarado, os procedimentos detectados com rótulos legíveis e o formulário de confirmação por grupo
+
 ### Requirement: Confirmação explícita do procedimento pelo NIR
 
-Qualquer usuário com papel ativo `nir` SHALL poder manter ou trocar o procedimento de um caso novo retido por divergência — de qualquer criador (equipe) —, escolhendo exatamente um dos 14 tipos do catálogo, inclusive não detectado. A ação SHALL exigir leitura confirmada e justificativa não vazia de até 500 caracteres, além de revisão e fonte vigentes. A confirmação SHALL solicitar nova extração e análise do mesmo caso, sem exigir upload nem aprovar clinicamente o pedido.
+Qualquer usuário com papel ativo `nir` SHALL poder manter ou trocar o grupo de entrada de um caso novo retido por divergência (de qualquer criador), escolhendo exatamente 1 dos 7 grupos SUREM. A ação SHALL exigir leitura confirmada e justificativa não vazia de até 500 caracteres, além de revisão e fonte vigentes, solicitando reprocessamento completo do mesmo caso sem novo upload.
 
 #### Scenario: Manter procedimento original é permitido
 - **GIVEN** caso novo com A declarado e B detectado
@@ -365,6 +395,25 @@ Qualquer usuário com papel ativo `nir` SHALL poder manter ou trocar o procedime
 - **GIVEN** um caso novo retido por divergência criado por outro usuário NIR
 - **WHEN** um NIR diferente confirma leitura, seleção e justificativa
 - **THEN** a confirmação é aceita e o reprocessamento é solicitado, com o NIR operador como ator do evento
+
+#### Scenario: Manter grupo original é permitido
+
+- **GIVEN** caso retido com grupo declarado `cardiologia` e procedimento detectado fora do grupo
+- **WHEN** o NIR confirma `cardiologia`, justifica e confirma leitura
+- **THEN** a confirmação é aceita e solicita reprocessamento completo para `cardiologia`
+
+#### Scenario: Trocar para outro grupo SUREM é permitido
+
+- **GIVEN** caso retido com grupo `cardiologia` e detecção compatível com `neurointervencao`
+- **WHEN** o NIR seleciona `neurointervencao`, justifica e confirma leitura
+- **THEN** `declared_group` é atualizado para `neurointervencao` e o caso é reprocessado no mesmo caso
+
+#### Scenario: NIR não-criador confirma grupo da equipe
+
+- **GIVEN** um caso retido criado por outro usuário NIR
+- **WHEN** um NIR diferente confirma leitura, grupo e justificativa
+- **THEN** a confirmação é aceita e o reprocessamento é solicitado com o NIR operador como ator
+
 ### Requirement: Revisão de procedimento aplica-se apenas a novos envios
 
 O novo contrato de confirmação SHALL ser atribuído apenas aos casos criados por envios após a implantação, inclusive cada caso de lote e novo reenvio corrigido. Casos anteriores não SHALL receber conversão, marcação retroativa ou interpretação de bypass como confirmação. O envio continua com um PDF por caso e tipo único.
@@ -440,6 +489,7 @@ O sistema SHALL oferecer ao papel ativo `nir` a página **«Casos Encerrados»**
 - **GIVEN** um identificador de caso em andamento sem intercorrência ativa
 - **WHEN** o NIR acessa o detalhe histórico diretamente pela URL
 - **THEN** recebe HTTP 404, sem expor qualquer conteúdo do caso
+
 ### Requirement: Extração do tipo de transporte do relatório
 
 O processamento no cluster pdf SHALL extrair o tipo de transporte do label estruturado `TRANSPORTE:` (linha iniciada pelo rótulo com valor na mesma linha) sobre o texto do caso — `extracted_text`, concatenado na ordem declarada dos documentos —, persistindo-o no campo do caso com domínio fechado: `Ambulância Básica` (inclusive a forma abreviada `BÁSICA`) → `basic`; `UTI Móvel` → `mobile_icu`; casamento tolerante a acento/caixa. Com múltiplas ocorrências no texto do caso, a última vence. Label ausente, valor vazio ou valor fora do domínio SHALL deixar o campo vazio — nunca inventado; menção narrativa sem o formato de rótulo não é capturada. O valor não vai a eventos e, como metadado administrativo não-identificante, SHALL sobreviver à minimização do `CLEANED` em ambos os modos, no molde dos metadados do cabeçalho.

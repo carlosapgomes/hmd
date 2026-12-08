@@ -34,7 +34,6 @@ from apps.cases.models import (
     Case,
     CaseDocument,
     CaseEvent,
-    CaseProcedure,
     CaseStatus,
 )
 from apps.cases.procedure_review import (
@@ -160,9 +159,9 @@ def _chain(fake: ScriptedLlmClient) -> Any:
     )
 
 
-def _make_marked_case(owner: User, *, declared: str = DECLARED_TYPE) -> Case:
+def _make_marked_case(owner: User, *, declared_group: str = "arteriografia") -> Case:
     """Caso marcado em LLM_EXTRACTING com fonte/anonimização reais."""
-    case = Case.objects.create(created_by=owner)
+    case = Case.objects.create(created_by=owner, declared_group=declared_group)
     case.start_pdf_extraction(user=None, role=SYSTEM_ROLE)
     case.complete_pdf_extraction(user=None, role=SYSTEM_ROLE)
     case.complete_anonymization(user=None, role=SYSTEM_ROLE)
@@ -184,7 +183,6 @@ def _make_marked_case(owner: User, *, declared: str = DECLARED_TYPE) -> Case:
     case.anonymized_text = _ANONYMIZED_TEXT
     case.pseudonym_map = dict(_PSEUDONYMS)
     case.save()
-    CaseProcedure.objects.create(case=case, procedure_type=declared, declared_by_nir=True)
     CaseEvent.objects.create(
         case=case,
         event_type=CaseEventType.CASE_PROCEDURE_REVIEW_ENABLED,
@@ -215,7 +213,7 @@ def _confirm_post_data(case: Case, *, justification: str = _CANARY_JUSTIFICATION
     fingerprint = source_fingerprint_for_case(case)
     assert fingerprint is not None
     return {
-        "procedure_type": DECLARED_TYPE,
+        "declared_group": "arteriografia",
         "review_justification": justification,
         "review_acknowledged": "on",
         "review_event_id": str(review.pk),
@@ -245,7 +243,7 @@ def _confirm_via_service(case: Case, owner: User, fake: ScriptedLlmClient) -> An
             case=case,
             user=owner,
             role=NIR_ROLE,
-            procedure_type=str(data["procedure_type"]),
+            declared_group=str(data["declared_group"]),
             review_acknowledged=data["review_acknowledged"],
             review_justification=str(data["review_justification"]),
             review_event_id=data["review_event_id"],
@@ -296,7 +294,7 @@ def test_dispatch_failure_preserves_confirmation_and_schedules_recovery(
     case.refresh_from_db()
     confirmation = latest_confirmation_event(case)
     assert confirmation is not None
-    assert list(get_declared_procedure_types(case)) == [DECLARED_TYPE]
+    assert case.declared_group == "arteriografia"
     assert (
         case.events.filter(event_type=CaseEventType.CASE_PROCEDURE_REPROCESSING_REQUESTED).count()
         == 1
@@ -370,7 +368,7 @@ def test_schedule_failure_persists_audit_and_returns_503(
     case.refresh_from_db()
     confirmation = latest_confirmation_event(case)
     assert confirmation is not None
-    assert list(get_declared_procedure_types(case)) == [DECLARED_TYPE]
+    assert case.declared_group == "arteriografia"
     event = case.events.get(event_type=CaseEventType.CASE_PROCEDURE_REPROCESS_ENQUEUE_FAILED)
     assert event.payload == {
         "confirmation_event_id": confirmation.pk,
@@ -451,7 +449,7 @@ def test_success_dispatch_has_single_owner_and_no_schedule(
     client.force_login(nir_user)
     fake = ScriptedLlmClient(
         [
-            json.dumps(_artifact([DETECTED_TYPE])),
+            json.dumps(_artifact([DECLARED_TYPE])),
             json.dumps(_llm2_response([DECLARED_TYPE])),
         ]
     )
@@ -562,7 +560,7 @@ def test_persisted_schedule_args_execute_real_recovery(
     monkeypatch.setattr("apps.anonymization.tasks.enqueue_case_anonymization", _no_anonymization)
     fake = ScriptedLlmClient(
         [
-            json.dumps(_artifact([DETECTED_TYPE])),
+            json.dumps(_artifact([DECLARED_TYPE])),
             json.dumps(_llm2_response([DECLARED_TYPE])),
         ]
     )
@@ -585,7 +583,7 @@ def test_stale_confirmation_job_is_noop(nir_user: User) -> None:
         nir_user,
         ScriptedLlmClient(
             [
-                json.dumps(_artifact([DETECTED_TYPE])),
+                json.dumps(_artifact([DECLARED_TYPE])),
                 json.dumps(_llm2_response([DECLARED_TYPE])),
             ]
         ),
@@ -613,7 +611,7 @@ def test_completed_case_recovery_is_noop(nir_user: User) -> None:
         nir_user,
         ScriptedLlmClient(
             [
-                json.dumps(_artifact([DETECTED_TYPE])),
+                json.dumps(_artifact([DECLARED_TYPE])),
                 json.dumps(_llm2_response([DECLARED_TYPE])),
             ]
         ),
@@ -639,7 +637,7 @@ def test_closed_case_recovery_is_noop(nir_user: User) -> None:
         nir_user,
         ScriptedLlmClient(
             [
-                json.dumps(_artifact([DETECTED_TYPE])),
+                json.dumps(_artifact([DECLARED_TYPE])),
                 json.dumps(_llm2_response([DECLARED_TYPE])),
             ]
         ),
@@ -668,7 +666,7 @@ def test_llm_error_stays_failed_without_loops(nir_user: User) -> None:
 
     fake = ScriptedLlmClient(
         [
-            json.dumps(_artifact([DETECTED_TYPE])),
+            json.dumps(_artifact([DECLARED_TYPE])),
             LlmError("network", "falha simulada"),
         ]
     )
@@ -677,7 +675,7 @@ def test_llm_error_stays_failed_without_loops(nir_user: User) -> None:
             case=case,
             user=nir_user,
             role=NIR_ROLE,
-            procedure_type=str(data["procedure_type"]),
+            declared_group=str(data["declared_group"]),
             review_acknowledged=data["review_acknowledged"],
             review_justification=str(data["review_justification"]),
             review_event_id=data["review_event_id"],

@@ -151,7 +151,7 @@ def test_view_post_non_creator_creates_case(
         reverse("intake:case_resubmit", args=[original.case_id]),
         {
             "documents": [pdf_factory()],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": "arteriografia",
             "correction_reason": REASON,
         },
     )
@@ -185,7 +185,7 @@ def test_view_post_invalid_no_write_non_creator(
         reverse("intake:case_resubmit", args=[original.case_id]),
         {
             "documents": [pdf_factory()],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": "arteriografia",
             "correction_reason": "  ",
         },
     )

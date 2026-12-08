@@ -21,7 +21,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import PROCEDURE_PROFILES, UNCATALOGED_PROCEDURE_TYPE
 
 # Limites do contrato (padrão ats-web, R1).
 MAX_EVIDENCE_FIELD_PATH_LENGTH = 120
@@ -68,8 +68,9 @@ Llm1Status = Literal["confirmado", "nao_informado", "incerto"]
 # Literal dos 14 tipos gerada a partir do catálogo (R4). ``Any`` apenas para o
 # checker (o valor em runtime é a ``Literal`` completa — a restrição de enum
 # vale na validação e no JSON Schema do pedido).
-_CATALOG_PROCEDURE_TYPES: tuple[str, ...] = tuple(
-    profile.procedure_type for profile in PROCEDURE_PROFILES
+_CATALOG_PROCEDURE_TYPES: tuple[str, ...] = (
+    *(profile.procedure_type for profile in PROCEDURE_PROFILES),
+    UNCATALOGED_PROCEDURE_TYPE,
 )
 ProcedimentoSolicitado: Any = Literal[_CATALOG_PROCEDURE_TYPES]
 
@@ -201,12 +202,19 @@ class Llm1Pedido(StrictModel):
     """
 
     procedimentos_solicitados: list[ProcedimentoSolicitado] = Field(default_factory=list)
+    procedimento_nao_catalogado_nome: str | None = Field(default=None, max_length=120)
     evidence_spans: list[Llm1EvidenceSpan] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _detection_requires_evidence(self) -> Self:
         if self.procedimentos_solicitados and not self.evidence_spans:
             raise ValueError("procedimentos_solicitados preenchido exige evidence_spans não vazia")
+        if UNCATALOGED_PROCEDURE_TYPE in self.procedimentos_solicitados:
+            name = (self.procedimento_nao_catalogado_nome or "").strip()
+            if not name:
+                raise ValueError(
+                    "procedimento_nao_catalogado_nome é obrigatório quando 'nao_catalogado' é detectado"
+                )
         return self
 
 

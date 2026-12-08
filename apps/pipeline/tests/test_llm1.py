@@ -94,6 +94,7 @@ def _artifact(procedure_types: list[str], *, english_context: bool = False) -> d
     return {
         "pedido": {
             "procedimentos_solicitados": procedure_types,
+            "procedimento_nao_catalogado_nome": None,
             "evidence_spans": [
                 {
                     "field_path": "pedido.procedimentos_solicitados",
@@ -516,3 +517,170 @@ def test_count_payload_includes_exames_realizados() -> None:
     }
     counts = _count_payload(artifact)
     assert counts["exames_realizados"] == 2
+
+
+def _make_grouped_llm_extracting_case(
+    *,
+    owner: User,
+    declared_group: str,
+    with_review_marker: bool = True,
+) -> Case:
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    from apps.cases.models import CaseDocument, CaseEvent
+    from apps.cases.procedure_review import PROCEDURE_REVIEW_VERSION
+
+    case = Case.objects.create(created_by=owner, declared_group=declared_group)
+    doc = CaseDocument.objects.create(
+        case=case,
+        position=1,
+        original_filename="pedido.pdf",
+        content_type="application/pdf",
+        size_bytes=10,
+        uploaded_by=owner,
+    )
+    doc.file.save("pedido.pdf", SimpleUploadedFile("pedido.pdf", b"%PDF-1.4 test"), save=True)
+    case.start_pdf_extraction(user=None, role=SYSTEM_ROLE)
+    case.complete_pdf_extraction(user=None, role=SYSTEM_ROLE)
+    case.complete_anonymization(user=None, role=SYSTEM_ROLE)
+    case.extracted_text = "Relatorio medico."
+    case.anonymized_text = _ANONYMIZED_TEXT
+    case.pseudonym_map = dict(_PSEUDONYMS)
+    case.save()
+    if with_review_marker:
+        CaseEvent.objects.create(
+            case=case,
+            event_type=CaseEventType.CASE_PROCEDURE_REVIEW_ENABLED,
+            actor_type=ActorType.SYSTEM,
+            actor=None,
+            actor_role=SYSTEM_ROLE,
+            payload={"version": PROCEDURE_REVIEW_VERSION},
+        )
+    return case
+
+
+@pytest.mark.django_db
+def test_grouped_case_multiple_intra_group_materializes_all_and_advances(owner_user: User) -> None:
+    """Slice 004 (R3): múltiplos procedimentos intra-grupo materializam como efetivos."""
+    case = _make_grouped_llm_extracting_case(owner=owner_user, declared_group="cardiologia")
+    fake = ScriptedLlmClient([json.dumps(_artifact(["cat_cardiaco", "angio_coronariana"]))])
+
+    result = _run(case, fake)
+    case.refresh_from_db()
+
+    assert result.has_divergence is False
+    assert case.manual_review_required is False
+    rows = {
+        row.procedure_type: row
+        for row in CaseProcedure.objects.filter(case=case).order_by("procedure_type")
+    }
+    assert set(rows) == {"angio_coronariana", "cat_cardiaco"}
+    assert all(row.declared_by_nir for row in rows.values())
+    assert all(row.detection_status == DetectionStatus.DETECTED for row in rows.values())
+
+
+@pytest.mark.django_db
+def test_grouped_case_nao_catalogado_saves_custom_label(owner_user: User) -> None:
+    """Slice 004 (R3): nao_catalogado em radiointervencao grava custom_label."""
+    case = _make_grouped_llm_extracting_case(owner=owner_user, declared_group="radiointervencao")
+    artifact = _artifact(["nao_catalogado"])
+    raw_pedido = artifact["pedido"]
+    assert isinstance(raw_pedido, dict)
+    pedido = dict(raw_pedido)
+    pedido["procedimento_nao_catalogado_nome"] = "Biópsia hepática guiada"
+    artifact["pedido"] = pedido
+    fake = ScriptedLlmClient([json.dumps(artifact)])
+
+    result = _run(case, fake)
+    assert result.has_divergence is False
+    row = CaseProcedure.objects.get(case=case, procedure_type="nao_catalogado")
+    assert row.declared_by_nir is True
+    assert row.detection_status == DetectionStatus.DETECTED
+    assert row.custom_label == "Biópsia hepática guiada"
+
+
+@pytest.mark.django_db
+def test_grouped_case_divergence_retains_with_digests(owner_user: User) -> None:
+    """Slice 004 (R3): tipo fora do grupo ou vazio retém com digests v1:."""
+    case = _make_grouped_llm_extracting_case(owner=owner_user, declared_group="cardiologia")
+    fake = ScriptedLlmClient([json.dumps(_artifact(["nefrostomia"]))])
+
+    result = _run(case, fake)
+    case.refresh_from_db()
+
+    assert result.has_divergence is True
+    assert case.status == CaseStatus.LLM_EXTRACTING
+    assert case.manual_review_required is True
+    assert case.manual_review_reason == "procedure_divergence"
+    review = case.events.filter(event_type=CaseEventType.CASE_GATE_PROCEDURE_DIVERGENCE).latest(
+        "id"
+    )
+    assert str(review.payload.get("source_fingerprint", "")).startswith("v1:")
+    assert str(review.payload.get("anonymized_text_digest", "")).startswith("v1:")
+    assert str(review.payload.get("pseudonym_map_digest", "")).startswith("v1:")
+
+
+@pytest.mark.django_db
+def test_grouped_case_post_confirmation_fallback_catch_all(owner_user: User) -> None:
+    """Slice 004 (R3): pós-confirmação sem detecção compatível cai no fallback catch-all."""
+    from apps.cases.models import CaseEvent
+    from apps.cases.procedure_review import (
+        PROCEDURE_REVIEW_VERSION,
+        anonymized_text_digest_for_case,
+        pseudonym_map_digest_for_case,
+        source_fingerprint_for_case,
+    )
+
+    nir_user = User.objects.create_user(username="nir-confirm", password="x")
+    case = _make_grouped_llm_extracting_case(
+        owner=owner_user, declared_group="angioplastia_membros"
+    )
+    review = CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_GATE_PROCEDURE_DIVERGENCE,
+        actor_type=ActorType.SYSTEM,
+        actor=None,
+        actor_role=SYSTEM_ROLE,
+        payload={
+            "classification": {"nefrostomia": "missing_declaration"},
+            "source_fingerprint": source_fingerprint_for_case(case),
+            "anonymized_text_digest": anonymized_text_digest_for_case(case),
+            "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+        },
+    )
+    CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
+        actor_type=ActorType.USER,
+        actor=nir_user,
+        actor_role="nir",
+        payload={
+            "version": PROCEDURE_REVIEW_VERSION,
+            "review_event_id": review.pk,
+            "previous_declared_group": "cardiologia",
+            "confirmed_group": "angioplastia_membros",
+            "selection_changed": True,
+            "justification": "Confirmado grupo correto pelo NIR.",
+            "source_fingerprint": source_fingerprint_for_case(case),
+            "anonymized_text_digest": anonymized_text_digest_for_case(case),
+            "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+        },
+    )
+
+    # LLM1 detecta apenas procedimento fora do grupo confirmado (ou vazio)
+    artifact_no_match = {**_artifact([]), "angio_fav": None}
+    fake = ScriptedLlmClient([json.dumps(artifact_no_match)])
+
+    result = _run(case, fake)
+    case.refresh_from_db()
+
+    assert result.has_divergence is False
+    assert case.manual_review_required is False
+    assert case.declared_group == "radiointervencao"
+    row = CaseProcedure.objects.get(
+        case=case, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+    assert row.custom_label != ""
+    assert CaseEvent.objects.filter(
+        case=case, event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED
+    ).exists()

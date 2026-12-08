@@ -1593,3 +1593,68 @@ def test_detail_context_displays_tracked_exams_ordered_with_dates(
         "Creatinina: 1,4 mg/dL (data: 10/11/2026)",
         "Ecocardiograma: Laudo assinado por MARIA DA SILVA (sem data no laudo)",
     ]
+
+
+@pytest.mark.django_db
+def test_detail_displays_declared_group_custom_label_and_sem_recomendacao(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+) -> None:
+    """R4 (slice 005): detalhe médico exibe grupo informado, custom_label e Sem recomendação."""
+    case = Case.objects.create(
+        created_by=nir_user,
+        declared_group="radiointervencao",
+        patient_name="MARIA DA SILVA",
+        agency_record_number="77889",
+        summary_text="Paciente <PESSOA_1> para biópsia hepática.",
+        pseudonym_map=_PSEUDONYMS,
+        policy_result={
+            "nao_catalogado": {
+                "procedure_type": "nao_catalogado",
+                "section_id": "",
+                "recommendation": "sem_recomendacao",
+                "refusal_reasons": [],
+                "criteria": [
+                    {
+                        "criterion": "anticoagulante",
+                        "status": "alerta",
+                        "severity": "informativo",
+                        "reason": "Marevan em uso — suspender 7 dias antes do procedimento",
+                    }
+                ],
+            }
+        },
+        suggested_action={
+            "procedures": {
+                "nao_catalogado": {
+                    "suggestion": "sem_recomendacao",
+                    "motivos": [],
+                }
+            },
+            "aggregate": {
+                "suggestion": "sem_recomendacao",
+                "motivos": [],
+            },
+        },
+    )
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Biópsia hepática",
+        declared_by_nir=True,
+        detection_status=DetectionStatus.DETECTED,
+    )
+    _advance_to_awaiting_doctor(case)
+
+    doctor = user_factory("medico-radio-uncataloged", (DOCTOR_ROLE,))
+    _login(client, doctor, DOCTOR_ROLE)
+
+    body = client.get(reverse("doctor:case_detail", args=[case.case_id])).content.decode()
+
+    assert "Grupo informado pelo NIR" in body
+    assert "Radiointervenção" in body
+    assert "Biópsia hepática" in body
+    assert "Sem recomendação" in body
+    assert "Marevan em uso" in body
+    assert 'text-bg-success mb-2">Aceitar</span>' not in body

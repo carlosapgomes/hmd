@@ -39,7 +39,7 @@ from apps.cases.models import (
     CaseEvent,
     CaseStatus,
 )
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import EXPECTED_GROUP_COUNT, PROCEDURE_GROUPS
 from apps.cases.procedure_review import (
     latest_review_event,
     source_fingerprint_for_case,
@@ -260,6 +260,11 @@ def _chain(fake: ScriptedLlmClient) -> Any:
     )
 
 
+DECLARED_GROUP = "arteriografia"
+SWITCH_GROUP = "cardiologia"
+SWITCH_GROUP_PROC = "cat_cardiaco"
+
+
 def _retained_case(user: User, fake: ScriptedLlmClient) -> Case:
     """Caso marcado retido por divergência via primitiva + pipeline reais."""
     with _chain(fake):
@@ -267,7 +272,7 @@ def _retained_case(user: User, fake: ScriptedLlmClient) -> Case:
             user=user,
             role=NIR_ROLE,
             file=_uploaded(),
-            procedure_type=DECLARED_TYPE,
+            declared_group=DECLARED_GROUP,
         )
     case.refresh_from_db()
     assert case.status == CaseStatus.LLM_EXTRACTING
@@ -280,7 +285,7 @@ def _post_confirm(
     client: Client,
     case: Case,
     *,
-    procedure_type: str = DECLARED_TYPE,
+    declared_group: str = DECLARED_GROUP,
     justification: str = "Confirmo apos leitura do relatorio principal.",
     acknowledged: bool = True,
     review_event_id: Any = "current",
@@ -295,7 +300,7 @@ def _post_confirm(
         fingerprint = source_fingerprint_for_case(case)
         assert fingerprint is not None
     data: dict[str, Any] = {
-        "procedure_type": procedure_type,
+        "declared_group": declared_group,
         "review_justification": justification,
         "review_event_id": review_event_id,
         "source_fingerprint": fingerprint,
@@ -398,18 +403,18 @@ def test_resubmission_marks_new_case_and_preserves_original(nir_user: User) -> N
 
 
 def test_journey_maintain_procedure_end_to_end(client: Client, nir_user: User) -> None:
-    """Manter A com detecção contraditória repetida até a análise confirmada."""
+    """Manter grupo declarado após divergência até a análise confirmada."""
     call_command("seed_prompts", stdout=StringIO())
     fake = ScriptedLlmClient(
         [
             json.dumps(_artifact([DETECTED_TYPE])),
-            json.dumps(_artifact([DETECTED_TYPE])),
+            json.dumps(_artifact([DECLARED_TYPE])),
             json.dumps(_llm2_response([DECLARED_TYPE])),
         ]
     )
     with _chain(fake):
         case = create_case_with_documents(
-            user=nir_user, role=NIR_ROLE, file=_uploaded(), procedure_type=DECLARED_TYPE
+            user=nir_user, role=NIR_ROLE, file=_uploaded(), declared_group=DECLARED_GROUP
         )
     case.refresh_from_db()
     assert case.manual_review_required is True
@@ -420,12 +425,10 @@ def test_journey_maintain_procedure_end_to_end(client: Client, nir_user: User) -
     body = response.content.decode()
     assert "Liberar caso" not in body
     parser = _parse(body)
-    assert len(parser.options) == CATALOG_SIZE
-    assert [value for value, _, _ in parser.options] == [
-        profile.procedure_type for profile in PROCEDURE_PROFILES
-    ]
+    assert len(parser.options) == EXPECTED_GROUP_COUNT
+    assert [value for value, _, _ in parser.options] == [g.slug for g in PROCEDURE_GROUPS]
     selected = [value for value, _, is_selected in parser.options if is_selected]
-    assert selected == [DECLARED_TYPE]
+    assert selected == [DECLARED_GROUP]
     assert "review_justification" in parser.textareas
     assert any(
         item.get("name") == "review_acknowledged" and item.get("type") == "checkbox"
@@ -443,39 +446,40 @@ def test_journey_maintain_procedure_end_to_end(client: Client, nir_user: User) -
     assert case.status == CaseStatus.AWAITING_DOCTOR
     applied = case.events.get(event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED)
     assert applied.payload["effective_procedures"] == [DECLARED_TYPE]
-    assert applied.payload["automatic_procedures"] == [DETECTED_TYPE]
+    assert applied.payload["automatic_procedures"] == [DECLARED_TYPE]
     assert CaseEventType.CASE_GATE_BYPASSED.value not in _event_types(case)
     assert len(fake.calls) == 3
 
 
 def test_journey_switch_to_undetected_end_to_end(client: Client, nir_user: User) -> None:
-    """Trocar A→C (não detectado): declarado vira o singleton confirmado."""
+    """Trocar grupo declarado: novo grupo dirige a extração e materializa seus procedimentos."""
     call_command("seed_prompts", stdout=StringIO())
     fake = ScriptedLlmClient(
         [
             json.dumps(_artifact([DETECTED_TYPE])),
-            json.dumps(_artifact([SWITCH_TARGET])),
-            json.dumps(_llm2_response([SWITCH_TARGET])),
+            json.dumps(_artifact([SWITCH_GROUP_PROC])),
+            json.dumps(_llm2_response([SWITCH_GROUP_PROC])),
         ]
     )
     with _chain(fake):
         case = create_case_with_documents(
-            user=nir_user, role=NIR_ROLE, file=_uploaded(), procedure_type=DECLARED_TYPE
+            user=nir_user, role=NIR_ROLE, file=_uploaded(), declared_group=DECLARED_GROUP
         )
     client.force_login(nir_user)
     case.refresh_from_db()
     assert case.manual_review_required is True
 
     with _chain(fake):
-        response = _post_confirm(client, case, procedure_type=SWITCH_TARGET)
+        response = _post_confirm(client, case, declared_group=SWITCH_GROUP)
     assert response.status_code == 302
     case.refresh_from_db()
     assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert case.declared_group == SWITCH_GROUP
     from apps.cases.procedures import get_declared_procedure_types
 
-    assert list(get_declared_procedure_types(case)) == [SWITCH_TARGET]
+    assert list(get_declared_procedure_types(case)) == [SWITCH_GROUP_PROC]
     applied = case.events.get(event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED)
-    assert applied.payload["effective_procedures"] == [SWITCH_TARGET]
+    assert applied.payload["effective_procedures"] == [SWITCH_GROUP_PROC]
 
 
 # ── R2: bypass legado recusado no marcado, preservado no histórico ─────────
@@ -592,7 +596,7 @@ def test_cardinality_repeated_field_rejected(
     response = client.post(
         reverse("intake:procedure_review_confirm", args=[case.case_id]),
         data={
-            "procedure_type": [DECLARED_TYPE, SWITCH_TARGET],
+            "declared_group": [DECLARED_GROUP, SWITCH_GROUP],
             "review_justification": "Justificativa válida.",
             "review_acknowledged": "on",
             "review_event_id": str(review.pk),
@@ -607,22 +611,22 @@ def test_cardinality_repeated_field_rejected(
 
 
 @pytest.mark.parametrize(
-    "procedure_type,justification,acknowledged",
+    "declared_group,justification,acknowledged",
     [
         ("", "Justificativa válida.", True),
         ("tipo_desconhecido", "Justificativa válida.", True),
-        (DECLARED_TYPE, "", True),
-        (DECLARED_TYPE, "   ", True),
-        (DECLARED_TYPE, "x" * 501, True),
-        (DECLARED_TYPE, "com\x00nul", True),
-        (DECLARED_TYPE, "Justificativa válida.", False),
+        (DECLARED_GROUP, "", True),
+        (DECLARED_GROUP, "   ", True),
+        (DECLARED_GROUP, "x" * 501, True),
+        (DECLARED_GROUP, "com\x00nul", True),
+        (DECLARED_GROUP, "Justificativa válida.", False),
     ],
 )
 def test_invalid_posts_rejected_without_mutation(
     client: Client,
     nir_user: User,
     _seeded_prompts: None,
-    procedure_type: str,
+    declared_group: str,
     justification: str,
     acknowledged: bool,
 ) -> None:
@@ -635,7 +639,7 @@ def test_invalid_posts_rejected_without_mutation(
     response = _post_confirm(
         client,
         case,
-        procedure_type=procedure_type,
+        declared_group=declared_group,
         justification=justification,
         acknowledged=acknowledged,
     )
@@ -655,7 +659,7 @@ def test_error_rerender_preserves_escaped_input_without_consent(
     client.force_login(nir_user)
     payload = '<script>alert("x")</script>'
 
-    response = _post_confirm(client, case, procedure_type="", justification=payload)
+    response = _post_confirm(client, case, declared_group="", justification=payload)
 
     assert response.status_code == 400
     body = response.content.decode()
@@ -739,7 +743,7 @@ def test_changed_bytes_rejected_without_mutation(
     response = client.post(
         reverse("intake:procedure_review_confirm", args=[case.case_id]),
         data={
-            "procedure_type": DECLARED_TYPE,
+            "declared_group": DECLARED_GROUP,
             "review_justification": "Justificativa válida.",
             "review_acknowledged": "on",
             "review_event_id": str(review.pk),
@@ -863,7 +867,7 @@ def test_select_renders_all_catalog_options_and_posts_without_js(
     )
     with _chain(fake):
         case = create_case_with_documents(
-            user=nir_user, role=NIR_ROLE, file=_uploaded(), procedure_type=DECLARED_TYPE
+            user=nir_user, role=NIR_ROLE, file=_uploaded(), declared_group=DECLARED_GROUP
         )
     case.refresh_from_db()
     assert case.manual_review_required is True
@@ -873,18 +877,13 @@ def test_select_renders_all_catalog_options_and_posts_without_js(
     assert response.status_code == 200
     body = response.content.decode()
     parser = _parse(body)
-    assert len(parser.options) == CATALOG_SIZE
-    # S1/R9: o card de revisão cita o catálogo completo.
-    assert "14 tipos do catálogo" in body
-    # S1/R10: neurointervenção presente com o label canônico, logo após
-    # a arteriografia cerebral.
+    assert len(parser.options) == EXPECTED_GROUP_COUNT
+    # S4/R4: o card de revisão cita os 7 grupos SUREM.
+    assert "7 grupos SUREM" in body
     values = [value for value, _, _ in parser.options]
-    assert "neurointerv" in values
-    assert values.index("neurointerv") == values.index("art_cerebral") + 1
+    assert "neurointervencao" in values
     by_value = {value: label for value, label, _ in parser.options}
-    assert by_value["neurointerv"] == (
-        "Neurointervenção (embolização de aneurisma ou malformação vascular intracraniana)"
-    )
+    assert by_value["neurointervencao"] == "Neurointervenção"
 
     with _chain(fake):
         response = _post_confirm(client, case)
@@ -906,7 +905,7 @@ def test_success_flash_uses_human_reference(
     )
     with _chain(fake):
         case = create_case_with_documents(
-            user=nir_user, role=NIR_ROLE, file=_uploaded(), procedure_type=DECLARED_TYPE
+            user=nir_user, role=NIR_ROLE, file=_uploaded(), declared_group=DECLARED_GROUP
         )
     case.refresh_from_db()
     assert case.display_reference == "33345"
@@ -921,3 +920,54 @@ def test_success_flash_uses_human_reference(
     # Referência humana na mensagem; o uid segue apenas como chave das URLs.
     assert "Caso 33345 confirmado" in body
     assert f"Caso {case.case_id}" not in body
+
+
+def test_procedure_review_form_uses_seven_surem_groups(
+    client: Client, nir_user: User, _seeded_prompts: None
+) -> None:
+    """Slice 004 (R4): revisão NIR exibe os 7 grupos SUREM e confirma grupo."""
+    from apps.cases.procedure_catalog import EXPECTED_GROUP_COUNT, PROCEDURE_GROUPS
+
+    fake = ScriptedLlmClient(
+        [
+            json.dumps(_artifact(["nefrostomia"])),
+            json.dumps(_artifact(["cat_cardiaco"])),
+            json.dumps(_llm2_response(["cat_cardiaco"])),
+        ]
+    )
+    with _chain(fake):
+        case = create_case_with_documents(
+            user=nir_user, role=NIR_ROLE, file=_uploaded(), declared_group="cardiologia"
+        )
+    case.refresh_from_db()
+    assert case.manual_review_required is True
+    client.force_login(nir_user)
+
+    response = client.get(reverse("intake:case_detail", args=[case.case_id]))
+    assert response.status_code == 200
+    body = response.content.decode()
+    parser = _parse(body)
+    assert len(parser.options) == EXPECTED_GROUP_COUNT
+    assert [value for value, _, _ in parser.options] == [g.slug for g in PROCEDURE_GROUPS]
+    selected = [value for value, _, is_selected in parser.options if is_selected]
+    assert selected == ["cardiologia"]
+
+    review = latest_review_event(case)
+    assert review is not None
+    fingerprint = source_fingerprint_for_case(case)
+    assert fingerprint is not None
+    with _chain(fake):
+        post_response = client.post(
+            reverse("intake:procedure_review_confirm", args=[case.case_id]),
+            data={
+                "declared_group": "cardiologia",
+                "review_justification": "Confirmo grupo cardiologia apos leitura.",
+                "review_acknowledged": "on",
+                "review_event_id": str(review.pk),
+                "source_fingerprint": fingerprint,
+            },
+        )
+    assert post_response.status_code == 302
+    case.refresh_from_db()
+    assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert case.declared_group == "cardiologia"

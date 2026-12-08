@@ -131,6 +131,12 @@ detalhe read-only (`case_detail.html`).
         <h2 class="h5 mb-0">Procedimentos do caso</h2>
       </div>
       <div class="card-body">
+        {% if declared_group_label %}
+        <p class="small mb-2">
+          <strong>Grupo informado pelo NIR:</strong>
+          <span class="badge rounded-pill text-bg-light border text-dark">{{ declared_group_label }}</span>
+        </p>
+        {% endif %}
         {% if declared %}
         <ul class="list-group list-group-flush">
           {% for procedure in declared %}
@@ -443,8 +449,10 @@ detalhe read-only (`case_detail.html`).
       <div class="card-body">
         {% if aggregate.suggestion == 'recusar' %}
         <span class="badge rounded-pill text-bg-danger mb-2">Recusar</span>
-        {% else %}
+        {% elif aggregate.suggestion == 'aceitar' %}
         <span class="badge rounded-pill text-bg-success mb-2">Aceitar</span>
+        {% else %}
+        <span class="badge rounded-pill text-bg-secondary mb-2">Sem recomendação</span>
         {% endif %}
         {% if aggregate.motivos %}
         <ul class="small text-muted mb-0">

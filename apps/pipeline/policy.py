@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 CriterionStatus = Literal["ok", "alerta", "nao_informado"]
 CriterionSeverity = Literal["recusa", "informativo"]
-Recommendation = Literal["recomenda_aceitar", "recomenda_recusar"]
+Recommendation = Literal["recomenda_aceitar", "recomenda_recusar", "sem_recomendacao"]
 
 # Requisitos gerais de checklist estáticos (protocolo da fonte — §2 do plano).
 _FASTING_REASON = "jejum mínimo de 8 horas antes do procedimento (checklist de agendamento)"
@@ -611,6 +611,15 @@ def evaluate_preop_policy(structured_data: dict[str, Any], procedure_type: str) 
     recusa. Tipo fora do catálogo → ``KeyError`` nomeando o tipo (fail-fast).
     """
     profile = get_procedure_profile(procedure_type)
+    if profile.criteria_section is None:
+        criteria = _evaluate_general_requirements(structured_data, procedure_type)
+        return PolicyResult(
+            procedure_type=procedure_type,
+            section_id="",
+            recommendation="sem_recomendacao",
+            refusal_reasons=(),
+            criteria=criteria,
+        )
     section = CRITERIA_SECTIONS[profile.criteria_section]
     criteria = _evaluate_section_criteria(
         structured_data, section

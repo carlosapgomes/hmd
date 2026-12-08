@@ -366,8 +366,11 @@ def test_by_type_uses_catalog_order_and_partial_decisions() -> None:
 
     rows = compute_by_procedure_type("hoje")
 
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
     assert [row["procedure_type"] for row in rows] == [
-        profile.procedure_type for profile in PROCEDURE_PROFILES
+        *(profile.procedure_type for profile in PROCEDURE_PROFILES),
+        UNCATALOGED_PROCEDURE_TYPE,
     ]
     by_type = {row["procedure_type"]: row for row in rows}
     assert by_type[ART_PERIF]["label"] == "Arteriografia periférica"
@@ -538,3 +541,70 @@ def test_summary_two_final_events_last_source_wins() -> None:
         "encerrados": 0,
         "administratively_closed": 0,
     }
+
+
+@pytest.mark.django_db
+def test_by_procedure_type_includes_uncataloged_and_by_group_counts_seven_groups() -> None:
+    """R3 (slice 006): tabela por tipo inclui nao_catalogado e quebra pelos 7 grupos SUREM."""
+    from apps.cases.events import CaseEventType
+    from apps.cases.models import ActorType, CaseEvent
+    from apps.cases.procedure_catalog import PROCEDURE_GROUPS, UNCATALOGED_PROCEDURE_TYPE
+    from apps.dashboard.metrics import compute_by_group
+
+    creator = _make_user("nir-slice006-metrics")
+    now = timezone.now()
+
+    case_cardio = Case.objects.create(created_by=creator, declared_group="cardiologia")
+    CaseProcedure.objects.create(
+        case=case_cardio,
+        procedure_type="cat_cardiaco",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.APPROVED,
+        doctor_decided_at=now,
+    )
+
+    case_uncat = Case.objects.create(created_by=creator, declared_group="radiointervencao")
+    CaseProcedure.objects.create(
+        case=case_uncat,
+        procedure_type=UNCATALOGED_PROCEDURE_TYPE,
+        custom_label="Biópsia renal",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.DENIED,
+        doctor_decided_at=now,
+    )
+
+    # Caso histórico sem declared_group: derivado do procedimento declarado.
+    case_legacy = Case.objects.create(created_by=creator, declared_group="")
+    CaseProcedure.objects.create(
+        case=case_legacy,
+        procedure_type="permicath",
+        declared_by_nir=True,
+    )
+
+    # Caso encerrado por reapresentação: excluído de ambas as contagens.
+    case_superseded = Case.objects.create(created_by=creator, declared_group="cardiologia")
+    CaseProcedure.objects.create(
+        case=case_superseded,
+        procedure_type="cat_cardiaco",
+        declared_by_nir=True,
+    )
+    CaseEvent.objects.create(
+        case=case_superseded,
+        event_type=CaseEventType.CASE_REAPPEARANCE_SUPERSEDED,
+        actor_type=ActorType.SYSTEM,
+        payload={},
+    )
+
+    by_type_rows = compute_by_procedure_type("hoje")
+    by_type = {row["procedure_type"]: row for row in by_type_rows}
+    assert UNCATALOGED_PROCEDURE_TYPE in by_type
+    assert by_type[UNCATALOGED_PROCEDURE_TYPE]["total"] == 1
+    assert by_type[UNCATALOGED_PROCEDURE_TYPE]["denied"] == 1
+    assert by_type["cat_cardiaco"]["total"] == 1
+
+    group_rows = compute_by_group("hoje")
+    assert [row["group"] for row in group_rows] == [g.slug for g in PROCEDURE_GROUPS]
+    by_group = {row["group"]: row for row in group_rows}
+    assert by_group["cardiologia"]["total"] == 1
+    assert by_group["radiointervencao"]["total"] == 1
+    assert by_group["implante_permicath"]["total"] == 1

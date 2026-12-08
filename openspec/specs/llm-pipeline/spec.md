@@ -24,7 +24,7 @@ O sistema SHALL chamar LLMs via OpenRouter usando o endpoint OpenAI-compatible (
 
 ### Requirement: Extração estruturada por tipo com guardas anti-alucinação
 
-A LLM1 SHALL extrair, a partir **exclusivamente** de `anonymized_text`, um artefato estruturado validado por schemas por tipo de procedimento: base comum (identificação mínima do pedido com tokens, contexto clínico, linha do tempo, exames com resultados objetivos, medicações/anticoagulação, comorbidades, contraindicações, `trechos_nao_classificados`) + blocos específicos por tipo (ex.: FAV → estado do acesso; filtro cava → TEp/contraindicação a anticoagulação; permicath → infecção ativa). Casos multiprocedimento usam **composição união** dos schemas numa **única chamada**; a lista de procedimentos detectados aceita qualquer tipo do catálogo (não apenas os declarados) — o modelo pode relatar um tipo não-declarado, que é o gatilho da revisão de divergência. Campos extraídos SHALL carregar `evidence_spans` (trecho citado do texto) e `status ∈ {confirmado, nao_informado, incerto}`; informação ausente NUNCA é completada. Guardas: validação strict do JSON contra o schema, language guard pt-BR (rejeita resposta em outro idioma), **no máximo 1 retry corretivo tipado** por chamada; esgotadas as guardas, o caso vai a `FAILED` com motivo (fail-closed) — nunca avança com artefato inválido.
+A LLM1 SHALL extrair de `anonymized_text` um artefato estruturado validado por schema composto conforme o grupo declarado (anexando `AngioFavBlock` opcional em `angioplastia_membros`, `FiltroCavaBlock` em `filtro_veia_cava` e `PermicathBlock` em `implante_permicath`). O campo `procedimentos_solicitados` SHALL aceitar qualquer um dos 14 procedimentos catalogados (enquadrando arteriografias diagnósticas não-cerebrais em `art_perif`) ou `nao_catalogado` acompanhado de `procedimento_nao_catalogado_nome`. Guardas strict de JSON, `evidence_spans`, language guard pt-BR e máximo 1 retry corretivo fail-closed SHALL ser preservados.
 
 #### Scenario: Extração feliz valida e persiste
 
@@ -44,9 +44,21 @@ A LLM1 SHALL extrair, a partir **exclusivamente** de `anonymized_text`, um artef
 - **WHEN** o language guard roda
 - **THEN** a resposta é rejeitada e o fluxo de retry corretivo é acionado
 
+#### Scenario: Extração identifica múltiplos procedimentos no mesmo grupo
+
+- **GIVEN** um caso declarado no grupo `cardiologia` cujo texto solicita cateterismo cardíaco e angioplastia coronariana
+- **WHEN** a LLM1 executa
+- **THEN** ambos os procedimentos são extraídos em `procedimentos_solicitados` com `evidence_spans` válidos
+
+#### Scenario: Extração identifica procedimento não catalogado com nome
+
+- **GIVEN** um caso cujo texto solicita procedimento fora dos 14 catalogados (ex.: biópsia hepática)
+- **WHEN** a LLM1 executa
+- **THEN** retorna `nao_catalogado` e preenche `procedimento_nao_catalogado_nome` com `evidence_spans`
+
 ### Requirement: Reconciliação declarado×detectado com gate de divergência
 
-O pipeline SHALL reconciliar os procedimentos declarados pelo NIR com os detectados pela extração, atualizando a detecção real por procedimento. Havendo divergência sem confirmação humana válida, mas com fonte e anonimização íntegras, o caso SHALL permanecer retido em `LLM_EXTRACTING`, com flag, motivo e evento auditável, sem sumarização nem fila médica. Inconsistência de fonte/anonimização no reprocessamento SHALL resultar em FAILED operacional, não nesse fallback de reconciliação. Nos novos envios, a confirmação explícita de um procedimento, mantido ou trocado, SHALL definir o objeto da análise no reprocessamento e resolver a divergência operacional sem modificar a evidência automática. Casos históricos sem o novo contrato mantêm a liberação por bypass com conjunto declarado preservado.
+Para casos com `declared_group`, o pipeline SHALL verificar se existe ao menos 1 procedimento detectado e se todos pertencem ao grupo declarado (múltiplos procedimentos no mesmo grupo passam sem divergência; `nao_catalogado` é compatível apenas com `radiointervencao`). Havendo 0 detectados ou procedimento fora do grupo sem confirmação vigente, o caso SHALL permanecer retido em `LLM_EXTRACTING` com `procedure_divergence`. Após confirmação humana de grupo, se a re-extração não encontrar procedimento compatível com o grupo confirmado, o caso SHALL resolver em fallback catch-all como `nao_catalogado` sob `radiointervencao`. Casos históricos sem `declared_group` preservam o fluxo legado.
 
 #### Scenario: Declaração e detecção coincidem
 - **GIVEN** um caso com `art_perif` declarado e detectado na extração
@@ -73,9 +85,27 @@ O pipeline SHALL reconciliar os procedimentos declarados pelo NIR com os detecta
 - **WHEN** o pipeline reconcilia
 - **THEN** a confirmação é invalidada de forma auditável e, havendo divergência, a revisão NIR volta a ser exigida em vez de aplicar autorização antiga; sem divergência, a análise automática pode prosseguir
 
+#### Scenario: Múltiplos procedimentos dentro do grupo passam sem divergência
+
+- **GIVEN** um caso declarado como `cardiologia` com `cat_cardiaco` e `angio_coronariana` detectados
+- **WHEN** a reconciliação executa
+- **THEN** ambos os procedimentos são gravados como efetivos e o pipeline avança sem retenção
+
+#### Scenario: Procedimento fora do grupo ou detecção vazia retém o caso
+
+- **GIVEN** um caso declarado como `cardiologia` em que o LLM1 detecta `nefrostomia` ou lista vazia
+- **WHEN** a reconciliação executa sem confirmação humana vigente
+- **THEN** o caso permanece retido em `LLM_EXTRACTING` com `procedure_divergence`
+
+#### Scenario: Confirmação sem detecção compatível cai no fallback catch-all
+
+- **GIVEN** um caso reprocessado após confirmação NIR de `angioplastia_membros` em que o LLM1 detecta lista vazia ou procedimento de outro grupo
+- **WHEN** a reconciliação pós-confirmação executa
+- **THEN** o caso resolve como `nao_catalogado` sob `radiointervencao` e avança para sumarização sem nova retenção
+
 ### Requirement: Recomendação consultiva determinística por procedimento
 
-O sistema SHALL avaliar, para cada procedimento do caso, critérios clínicos determinísticos a partir do artefato extraído: thresholds da seção do tipo (S1–S8 do catálogo) e requisitos gerais (anticoagulantes/antiagregantes com protocolo de suspensão, metformina, alergia a contraste, peso > 180 kg, jejum, isolamento, creatinina ≥ 1,5 com nefroproteção/liberação de Nefrologia, suporte anestésico). Cada critério produz `ok | alerta (com motivo) | nao_informado`; o resultado global por procedimento é `recomenda_aceitar` ou `recomenda_recusar` com a lista de motivos. A policy **nunca bloqueia** — recomenda e explica; o médico decide. O resultado SHALL ser persistido no caso e resumido em evento.
+O sistema SHALL avaliar, para cada procedimento efetivo do caso, critérios clínicos determinísticos a partir do artefato extraído: thresholds da seção S1–S8 quando catalogado e requisitos gerais informativos sempre. O resultado global por procedimento SHALL ser `recomenda_aceitar`, `recomenda_recusar` ou `sem_recomendacao`. Procedimentos `nao_catalogado` (ou resolvidos via fallback catch-all) SHALL produzir `sem_recomendacao`, mantendo a avaliação completa dos requisitos gerais informativos. A policy nunca bloqueia a decisão médica.
 
 #### Scenario: Critério fora do threshold gera alerta
 
@@ -94,6 +124,18 @@ O sistema SHALL avaliar, para cada procedimento do caso, critérios clínicos de
 - **GIVEN** um procedimento com todos os critérios dentro dos thresholds e requisitos gerais ok
 - **WHEN** a policy avalia
 - **THEN** a recomendação global é `recomenda_aceitar` sem motivos de recusa
+
+#### Scenario: Procedimento não catalogado recebe sem_recomendacao com alertas gerais
+
+- **GIVEN** um procedimento `nao_catalogado` com uso de anticoagulante identificado
+- **WHEN** a policy avalia
+- **THEN** a recomendação global é `sem_recomendacao` (nunca `recomenda_aceitar`) e o requisito geral de anticoagulante é emitido como alerta informativo
+
+#### Scenario: Critério fora do threshold gera alerta em procedimento catalogado
+
+- **GIVEN** um procedimento `cat_cardiaco` com plaquetas abaixo de 100.000
+- **WHEN** a policy avalia
+- **THEN** o critério de plaquetas gera `alerta` e a recomendação global é `recomenda_recusar`
 
 ### Requirement: Prior-case com fallback por nome e nascimento
 
@@ -144,7 +186,7 @@ O sistema SHALL localizar contexto de decisões anteriores por procedimento usan
 
 ### Requirement: Sumarização com policy determinística prevalecendo
 
-A LLM2 SHALL produzir, numa única chamada por caso, o sumário apresentável e a sugestão por procedimento, recebendo **apenas** uma cópia do artefato LLM1 filtrada pelos tipos reconciliados ou confirmados, o resultado da policy, os resumos de prior-case e, quando aplicável, contexto técnico da confirmação humana — tudo anonimizado. A sugestão final SHALL respeitar a decisão da policy determinística: se a policy recomenda recusar um procedimento, a sugestão do LLM para esse procedimento É recusa (o LLM não pode "suavizar"); a recomendação mais restritiva prevalece no agregado do caso. Confirmação humana não constitui evidência clínica, não autoriza inventar dados e não altera a policy. Falhas seguem o mesmo regime fail-closed da extração.
+A LLM2 SHALL produzir o sumário clínico (incluindo resultados de exames encontrados) e a sugestão por procedimento (`aceitar`, `recusar` ou `sem_recomendacao`), recebendo apenas conteúdo anonimizado. Quando a policy retornar `recomenda_recusar`, prevalece `recusar`; quando a policy retornar `sem_recomendacao`, a sugestão persistida SHALL ser `sem_recomendacao`. Justificativa livre de confirmação não é enviada ao LLM.
 
 #### Scenario: Policy de recusa prevalece sobre sugestão do LLM
 - **GIVEN** um procedimento cuja policy recomenda recusar e uma resposta LLM2 sugerindo aceitar
@@ -170,6 +212,12 @@ A LLM2 SHALL produzir, numa única chamada por caso, o sumário apresentável e 
 - **GIVEN** procedimento confirmado com policy recomendando recusar
 - **WHEN** LLM2 sugere aceitar
 - **THEN** a sugestão persistida é recusa com os motivos da policy, mantendo a decisão final do médico livre
+
+#### Scenario: Policy sem_recomendacao prevalece no LLM2
+
+- **GIVEN** um caso com procedimento `nao_catalogado` cuja policy retornou `sem_recomendacao`
+- **WHEN** a LLM2 conclui a sumarização
+- **THEN** o sumário apresenta os achados e exames do relatório e a sugestão persistida é `sem_recomendacao`
 
 ### Requirement: Processamento assíncrono no cluster llm
 

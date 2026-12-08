@@ -874,3 +874,56 @@ def test_history_shows_immediate_link_and_current_representative(
     content = response.content.decode()
     assert str(incoming_b.case_id) in content
     assert str(incoming_c.case_id) in content
+
+
+# ── Slice 006 (grupos-exames-surem): exclusão de nao_catalogado ─────────────
+
+
+def test_uncataloged_excluded_from_effective_set_and_classify_pair() -> None:
+    """R1 (slice 006): nao_catalogado nunca casa na identidade de reapresentação."""
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    assert not reappearance_module.effective_procedure_sets_equal(
+        (UNCATALOGED_PROCEDURE_TYPE,), (UNCATALOGED_PROCEDURE_TYPE,)
+    )
+    assert not reappearance_module.effective_procedure_sets_equal(
+        (ANGIO_TYPE, UNCATALOGED_PROCEDURE_TYPE), (ANGIO_TYPE, UNCATALOGED_PROCEDURE_TYPE)
+    )
+    sig_a = reappearance_module.IdentitySignals(
+        name="Maria da Silva",
+        record_number="99881",
+        patient_cns="207139200176053",
+        procedures=(UNCATALOGED_PROCEDURE_TYPE,),
+    )
+    sig_b = reappearance_module.IdentitySignals(
+        name="Maria da Silva",
+        record_number="99881",
+        patient_cns="207139200176053",
+        procedures=(UNCATALOGED_PROCEDURE_TYPE,),
+    )
+    result = reappearance_module.classify_pair(sig_a, sig_b)
+    assert result.verdict == "no_match"
+    assert result.origin is None
+
+
+@NEW_MODE
+@pytest.mark.django_db
+def test_uncataloged_cases_remain_independent_in_reappearance(nir_user: User) -> None:
+    """R1 (slice 006): dois casos nao_catalogado do mesmo paciente não se substituem."""
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    prior = Case.objects.create(created_by=nir_user, declared_group="radiointervencao")
+    _declared(prior, UNCATALOGED_PROCEDURE_TYPE)
+    _identity(prior, number="uncat-1", cns="207139200176053")
+    _awaiting(prior)
+
+    incoming = Case.objects.create(created_by=nir_user, declared_group="radiointervencao")
+    _declared(incoming, UNCATALOGED_PROCEDURE_TYPE)
+    _identity(incoming, number="uncat-1", cns="207139200176053")
+    _awaiting(incoming)
+
+    assert reappearance_module.find_medical_replacement_candidate(incoming) is None
+    assert reappearance_module.resolve_medical_replacement(incoming) is None
+    assert not CaseReappearance.objects.exists()
+    prior.refresh_from_db()
+    assert prior.status == CaseStatus.AWAITING_DOCTOR

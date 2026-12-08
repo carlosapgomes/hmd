@@ -41,7 +41,11 @@ from apps.cases.models import (
     ResolutionKind,
     SchedulingUnit,
 )
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES, get_procedure_profile
+from apps.cases.procedure_catalog import (
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    safe_procedure_label,
+)
 
 if TYPE_CHECKING:
     from apps.accounts.models import User
@@ -101,15 +105,19 @@ DENIAL_REPLY_TEMPLATE = (
 
 # Ordem canônica dos itens da resposta: índice do tipo no registro do catálogo.
 _CATALOG_ORDER: dict[str, int] = {
-    profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
+    **{profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)},
+    UNCATALOGED_PROCEDURE_TYPE: len(PROCEDURE_PROFILES),
 }
 
 
 def _denial_items(rows: list[CaseProcedure]) -> str:
     """Items do corpo da resposta: um por row negada, na ordem do catálogo."""
-    ordered = sorted(rows, key=lambda row: _CATALOG_ORDER[row.procedure_type])
+    ordered = sorted(
+        rows,
+        key=lambda row: _CATALOG_ORDER.get(row.procedure_type, len(_CATALOG_ORDER)),
+    )
     return "\n".join(
-        f"- {get_procedure_profile(row.procedure_type).label}: {row.doctor_reason}"
+        f"- {safe_procedure_label(row.procedure_type, row.custom_label)}: {row.doctor_reason}"
         for row in ordered
     )
 

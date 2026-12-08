@@ -61,15 +61,26 @@ from apps.cases.event_trail import build_event_trail_context
 from apps.cases.events import CaseEventType
 from apps.cases.models import Case, CaseDocument, CaseEvent, CaseStatus, SchedulingUnit
 from apps.cases.navigation import resolve_safe_next_url
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import (
+    PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
+    get_procedure_group,
+    safe_procedure_label,
+)
 from apps.cases.reappearance import recovery_status_for_case
 from apps.cases.units import unit_label
 
-from .case_labels import CASE_NEXT_STEP_LABELS, CASE_RESULT_LABELS, PROCEDURE_TYPE_OPTIONS
+from .case_labels import (
+    CASE_NEXT_STEP_LABELS,
+    CASE_RESULT_LABELS,
+    PROCEDURE_GROUP_OPTIONS,
+    PROCEDURE_TYPE_OPTIONS,
+)
 from .metrics import (
     DEFAULT_PERIOD,
     VALID_PERIODS,
     compute_avg_time_to_decision,
+    compute_by_group,
     compute_by_procedure_type,
     compute_by_unit,
     compute_summary,
@@ -95,9 +106,14 @@ CASE_SCOPES: tuple[tuple[str, str], ...] = (
     (DEFAULT_SCOPE, "Todos (inclui encerrados)"),
 )
 _SCOPE_VALUES: frozenset[str] = frozenset(value for value, _ in CASE_SCOPES)
+_GROUP_VALUES: frozenset[str] = frozenset(group_slug for group_slug, _ in PROCEDURE_GROUP_OPTIONS)
 _PROCEDURE_TYPE_VALUES: frozenset[str] = frozenset(
     procedure_type for procedure_type, _ in PROCEDURE_TYPE_OPTIONS
 )
+_CATALOG_INDEX: dict[str, int] = {
+    profile.procedure_type: index for index, profile in enumerate(PROCEDURE_PROFILES)
+}
+_CATALOG_INDEX[UNCATALOGED_PROCEDURE_TYPE] = len(PROCEDURE_PROFILES)
 
 # Paginação da lista (R1/D1): SSR puro, sem partial/HTMX.
 CASE_LIST_PAGE_SIZE = 25
@@ -111,6 +127,7 @@ _PRESERVED_FILTERS: tuple[str, ...] = (
     "period",
     "scope",
     "status",
+    "group",
     "procedure_type",
     "q",
     "date_from",
@@ -160,6 +177,11 @@ def _valid_status(value: str) -> str:
     return value if value in CaseStatus.values else ""
 
 
+def _valid_group(value: str) -> str:
+    """Grupo SUREM válido ou ``""`` (fora dos 7 grupos = ausente)."""
+    return value if value in _GROUP_VALUES else ""
+
+
 def _valid_procedure_type(value: str) -> str:
     """Tipo de exame do catálogo ou ``""`` (fora do catálogo = ausente)."""
     return value if value in _PROCEDURE_TYPE_VALUES else ""
@@ -168,17 +190,19 @@ def _valid_procedure_type(value: str) -> str:
 def _has_explicit_list_filters(params: Mapping[str, str]) -> bool:
     """Há algum filtro de LISTA com valor VÁLIDO na query? (R1/D2)
 
-    Os filtros da lista são ``scope``, ``status``, ``procedure_type``, ``q``,
-    ``date_from`` e ``date_to`` (o ``period`` é das MÉTRICAS e não conta aqui).
+    Os filtros da lista são ``scope``, ``status``, ``group``,
+    ``procedure_type``, ``q``, ``date_from`` e ``date_to`` (o ``period`` é das
+    MÉTRICAS e não conta aqui).
 
-    Só valores válidos contam: escopo/status/tipo desconhecido cai fora e não
-    derruba o default. O termo de busca conta como preenchido mesmo com menos de
-    ``MIN_SEARCH_LENGTH`` (o usuário filtrou; a consulta é que ignora o termo) e
-    datas inválidas não contam.
+    Só valores válidos contam: escopo/status/grupo/tipo desconhecido cai fora e
+    não derruba o default. O termo de busca conta como preenchido mesmo com
+    menos de ``MIN_SEARCH_LENGTH`` (o usuário filtrou; a consulta é que ignora o
+    termo) e datas inválidas não contam.
     """
     return bool(
         _valid_scope(params.get("scope", ""))
         or _valid_status(params.get("status", ""))
+        or _valid_group(params.get("group", ""))
         or _valid_procedure_type(params.get("procedure_type", ""))
         or params.get("q", "").strip()
         or _parse_iso_date(params.get("date_from", ""))
@@ -216,6 +240,7 @@ def _resolve_filters(params: Mapping[str, str]) -> dict[str, str]:
         "period": period,
         "scope": scope,
         "status": _valid_status(params.get("status", "")),
+        "group": _valid_group(params.get("group", "")),
         "procedure_type": _valid_procedure_type(params.get("procedure_type", "")),
         "q": params.get("q", ""),
         "date_from": date_from,
@@ -267,6 +292,16 @@ def _list_cases(filters: Mapping[str, str]) -> QuerySet[Case]:
         cases = cases.exclude(status=CaseStatus.CLEANED)
     if filters["status"]:
         cases = cases.filter(status=filters["status"])
+    if filters["group"]:
+        group_types = get_procedure_group(filters["group"]).procedure_types
+        cases = cases.filter(
+            Q(declared_group=filters["group"])
+            | Q(
+                declared_group="",
+                procedures__declared_by_nir=True,
+                procedures__procedure_type__in=group_types,
+            )
+        ).distinct()
     if filters["procedure_type"]:
         cases = cases.filter(
             procedures__declared_by_nir=True,
@@ -282,10 +317,21 @@ def _list_cases(filters: Mapping[str, str]) -> QuerySet[Case]:
     return cases.order_by("-created_at").prefetch_related("procedures")
 
 
-def _procedure_labels(declared_types: list[str]) -> list[str]:
-    """Labels legíveis dos tipos declarados, na ordem canônica do catálogo."""
-    declared = set(declared_types)
-    return [profile.label for profile in PROCEDURE_PROFILES if profile.procedure_type in declared]
+def _procedure_labels_from_case(case: Case) -> list[str]:
+    """Labels legíveis dos procedimentos declarados (inclui custom_label e históricos)."""
+    rows = [row for row in case.procedures.all() if row.declared_by_nir]
+    rows.sort(key=lambda row: _CATALOG_INDEX.get(row.procedure_type, len(_CATALOG_INDEX)))
+    return [safe_procedure_label(row.procedure_type, row.custom_label) for row in rows]
+
+
+def _declared_group_label(declared_group: str) -> str:
+    """Rótulo legível do grupo SUREM declarado pelo NIR (vazio se ausente)."""
+    if not declared_group:
+        return ""
+    try:
+        return get_procedure_group(declared_group).label
+    except KeyError:
+        return declared_group
 
 
 def _result_label(*, outcome: str, administratively_closed: bool) -> str:
@@ -310,7 +356,6 @@ def _case_card(case: Case, *, outcome: str, administratively_closed: bool) -> di
     declarados, data/hora de inserção e o resultado imutável. A ação de
     encerramento administrativo vive no DETALHE do caso (slice 002), não aqui.
     """
-    declared_types = [row.procedure_type for row in case.procedures.all() if row.declared_by_nir]
     return {
         "case_id": case.case_id,
         "short_id": str(case.case_id)[:8],
@@ -319,7 +364,8 @@ def _case_card(case: Case, *, outcome: str, administratively_closed: bool) -> di
         "origin_unit": case.origin_unit,
         "agency_record_number": case.agency_record_number,
         "status_label": case.get_status_display(),
-        "procedure_labels": _procedure_labels(declared_types),
+        "declared_group_label": _declared_group_label(case.declared_group),
+        "procedure_labels": _procedure_labels_from_case(case),
         "created_at": timezone.localtime(case.created_at),
         "result_label": _result_label(
             outcome=outcome, administratively_closed=administratively_closed
@@ -398,6 +444,7 @@ def home(request: HttpRequest) -> HttpResponse:
         ],
         "summary": compute_summary(period),
         "by_type": compute_by_procedure_type(period),
+        "by_group": compute_by_group(period),
         "by_unit": compute_by_unit(period),
         # Rótulos de unidade da fonte única (change unit-labels-env, D2/D4):
         # derivados de ``settings.UNIT_LABELS`` — renomear um rótulo não exige
@@ -415,6 +462,8 @@ def home(request: HttpRequest) -> HttpResponse:
         "list_qs": urlencode(_list_filter_params(filters)),
         "scope": filters["scope"],
         "status": filters["status"],
+        "group": filters["group"],
+        "group_options": PROCEDURE_GROUP_OPTIONS,
         "procedure_type": filters["procedure_type"],
         "procedure_type_options": PROCEDURE_TYPE_OPTIONS,
         "q": filters["q"],
@@ -466,7 +515,6 @@ def _case_detail_context(case: Case, *, filters: Mapping[str, str]) -> dict[str,
     via API compartilhada — paridade com o detalhe médico), renderizado
     após "Procedimentos declarados", antes do texto extraído.
     """
-    declared_types = [row.procedure_type for row in case.procedures.all() if row.declared_by_nir]
     detail_url = reverse("dashboard:case_detail", args=[case.case_id])
     documents: list[CaseDocument] = list(case.documents.all())
     attachments: list[CaseAttachment] = list(case.attachments.all())
@@ -491,7 +539,8 @@ def _case_detail_context(case: Case, *, filters: Mapping[str, str]) -> dict[str,
         "created_at": timezone.localtime(case.created_at),
         "status_label": case.get_status_display(),
         "next_step_label": CASE_NEXT_STEP_LABELS[case.status],
-        "procedure_labels": _procedure_labels(declared_types),
+        "declared_group_label": _declared_group_label(case.declared_group),
+        "procedure_labels": _procedure_labels_from_case(case),
         "can_close": case.status != CaseStatus.CLEANED,
         "event_trail": build_event_trail_context(case),
         # Pendência atual de recuperação (slice 002 unidade D, R4.10):

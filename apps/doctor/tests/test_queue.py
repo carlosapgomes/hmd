@@ -1514,3 +1514,149 @@ def test_queue_default_option_shows_total_pending_distinct(
     assert ">Todas</option>" in decided_body
     assert "Todas (" not in decided_body
     assert "angio (2)" not in decided_body
+
+
+# ── Slice 002 (grupos-exames-surem): roteamento M:N e nao_catalogado ─────
+
+
+@pytest.mark.django_db
+def test_queue_seed_routing_angio_carotidas_neuro_and_flebografia_radio(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+    login_user: Callable[[User, str], None],
+    assign_specialties: Callable[[User, Sequence[str]], None],
+) -> None:
+    """R5: no seed inicial, angio_carotidas vai para neuro e flebografia para radio."""
+    carotid = _make_awaiting_case(nir_user, ("angio_carotidas",), patient_name="Paciente Carotida")
+    flebo = _make_awaiting_case(nir_user, ("flebografia",), patient_name="Paciente Flebo")
+
+    doc_neuro = user_factory("q-neuro", (DOCTOR_ROLE,))
+    assign_specialties(doc_neuro, ("neuro",))
+    login_user(doc_neuro, DOCTOR_ROLE)
+    neuro_body = client.get(reverse("doctor:queue")).content.decode()
+    assert str(carotid.case_id) in neuro_body
+    assert str(flebo.case_id) not in neuro_body
+
+    doc_radio = user_factory("q-radio", (DOCTOR_ROLE,))
+    assign_specialties(doc_radio, ("radio",))
+    login_user(doc_radio, DOCTOR_ROLE)
+    radio_body = client.get(reverse("doctor:queue")).content.decode()
+    assert str(flebo.case_id) in radio_body
+    assert str(carotid.case_id) not in radio_body
+
+
+@pytest.mark.django_db
+def test_queue_many_to_many_procedure_visible_to_both_specialties(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+    login_user: Callable[[User, str], None],
+    assign_specialties: Callable[[User, Sequence[str]], None],
+) -> None:
+    """R3/R5: procedimento vinculado a 2 especialidades aparece para ambas e filtra por ambas."""
+    from apps.accounts.models import DoctorSpecialty
+    from apps.cases.models import ProcedureSpecialtyRouting
+
+    angio_spec, _ = DoctorSpecialty.objects.get_or_create(name="angio")
+    ProcedureSpecialtyRouting.objects.get_or_create(
+        procedure_type="angio_carotidas",
+        specialty=angio_spec,
+    )
+    carotid = _make_awaiting_case(nir_user, ("angio_carotidas",), patient_name="Caso MN")
+
+    doc_neuro = user_factory("q-mn-neuro", (DOCTOR_ROLE,))
+    assign_specialties(doc_neuro, ("neuro",))
+    login_user(doc_neuro, DOCTOR_ROLE)
+    neuro_body = client.get(reverse("doctor:queue"), {"subtype": "neuro"}).content.decode()
+    assert str(carotid.case_id) in neuro_body
+    assert "angio, neuro" in neuro_body or "neuro, angio" in neuro_body
+
+    doc_angio = user_factory("q-mn-angio", (DOCTOR_ROLE,))
+    assign_specialties(doc_angio, ("angio",))
+    login_user(doc_angio, DOCTOR_ROLE)
+    angio_body = client.get(reverse("doctor:queue"), {"subtype": "angio"}).content.decode()
+    assert str(carotid.case_id) in angio_body
+
+    doc_cardio = user_factory("q-mn-cardio", (DOCTOR_ROLE,))
+    assign_specialties(doc_cardio, ("cardio",))
+    login_user(doc_cardio, DOCTOR_ROLE)
+    cardio_body = client.get(reverse("doctor:queue")).content.decode()
+    assert str(carotid.case_id) not in cardio_body
+
+
+@pytest.mark.django_db
+def test_queue_detail_and_form_support_uncataloged_and_legacy_without_keyerror(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+    login_user: Callable[[User, str], None],
+    assign_specialties: Callable[[User, Sequence[str]], None],
+) -> None:
+    """R3/R4: nao_catalogado com custom_label e tipo histórico não geram KeyError."""
+    from apps.cases.procedures import format_procedure_selection, get_declared_procedure_types
+    from apps.doctor.forms import DoctorDecisionForm
+    from apps.doctor.presenters import build_case_detail_context
+
+    case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        declared_group="radiointervencao",
+        patient_name="Paciente Nao Catalogado",
+        policy_result={
+            "nao_catalogado": {
+                "recommendation": "sem_recomendacao",
+                "criteria": [],
+                "refusal_reasons": [],
+            }
+        },
+    )
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Embolização esplênica",
+        declared_by_nir=True,
+    )
+
+    doc_radio = user_factory("q-radio-uncat", (DOCTOR_ROLE,))
+    assign_specialties(doc_radio, ("radio",))
+    login_user(doc_radio, DOCTOR_ROLE)
+
+    queue_body = client.get(reverse("doctor:queue")).content.decode()
+    assert str(case.case_id) in queue_body
+    assert "Embolização esplênica" in queue_body
+
+    assert get_declared_procedure_types(case) == ("nao_catalogado",)
+    assert format_procedure_selection(("nao_catalogado",)) == "Procedimento não catalogado"
+
+    detail_ctx = build_case_detail_context(case)
+    assert detail_ctx["declared"][0]["label"] == "Embolização esplênica"  # type: ignore[index]
+    assert detail_ctx["declared"][0]["subtype"] == "radio"  # type: ignore[index]
+    assert detail_ctx["advisories"][0]["recommendation_label"] == "Sem recomendação"  # type: ignore[index]
+
+    form = DoctorDecisionForm(case=case)
+    fields = form.procedure_fields()
+    assert fields[0]["label"] == "Embolização esplênica"
+    assert fields[0]["subtype"] == "radio"
+
+    # Código histórico fora do catálogo atual não deve lançar KeyError
+    legacy_case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        patient_name="Paciente Legado",
+    )
+    CaseProcedure.objects.bulk_create(
+        [
+            CaseProcedure(
+                case=legacy_case,
+                procedure_type="legado_removido",
+                custom_label="Exame Legado",
+                declared_by_nir=True,
+            )
+        ]
+    )
+    assert get_declared_procedure_types(legacy_case) == ("legado_removido",)
+    legacy_ctx = build_case_detail_context(legacy_case)
+    assert legacy_ctx["declared"][0]["label"] == "Exame Legado"  # type: ignore[index]
+    legacy_form = DoctorDecisionForm(case=legacy_case)
+    assert legacy_form.procedure_fields()[0]["label"] == "Exame Legado"

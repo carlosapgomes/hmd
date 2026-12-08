@@ -138,6 +138,16 @@
         </li>
       </ul>
     </div>
+    <div class="card mb-3">
+      <div class="card-header">Casos por grupo SUREM</div>
+      <ul class="list-group list-group-flush">
+        {% for item in by_group %}
+        <li class="list-group-item d-flex justify-content-between">
+          <span>{{ item.label }}</span><span class="fw-bold">{{ item.total }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
     <div class="card text-center">
       <div class="card-body">
         <div class="fs-3 fw-bold">{{ avg_time }}</div>
@@ -172,6 +182,15 @@
           <option value="">Todos</option>
           {% for value, label in status_options %}
           <option value="{{ value }}"{% if value == status %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="form-label mb-0 small" for="list-group">Grupo</label>
+        <select class="form-select form-select-sm" id="list-group" name="group">
+          <option value="">Todos</option>
+          {% for value, label in group_options %}
+          <option value="{{ value }}"{% if value == group %} selected{% endif %}>{{ label }}</option>
           {% endfor %}
         </select>
       </div>
@@ -223,6 +242,9 @@
               <div class="small text-muted mt-1">{{ item.next_step_label }}</div>
             </div>
             <div class="col-6 col-lg-3">
+              {% if item.declared_group_label %}
+              <div class="small text-muted mb-1">{{ item.declared_group_label }}</div>
+              {% endif %}
               <div class="d-flex flex-wrap gap-1">
                 {% if item.procedure_labels %}
                 {% for label in item.procedure_labels %}

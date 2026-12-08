@@ -4,6 +4,69 @@ Formato: versões com resumo por change (Keep a Changelog adaptado ao workflow
 OpenSpec — cada change tem proposal/design/slices/specs arquivados em
 `openspec/changes/archive/`).
 
+## [0.1.33] — 2026-12-08
+
+**Entrada NIR em 7 grupos SUREM, `nao_catalogado` com `sem_recomendacao`
+e roteamento médico M:N no Admin (BREAKING de UI para o NIR)** — 2
+changes (`grupos-exames-surem`, 6 slices TDD + gate;
+`ativacao-prompts-grupos`, 1 slice TDD, `skip_specs`). Suíte 2928 →
+**2985** (+57 testes). **COM migrations (3):** `cases.0018_groups_and_routing`
+(schema: `Case.declared_group`, `CaseProcedure.custom_label`, tabela
+`ProcedureSpecialtyRouting`), `cases.0019_seed_procedure_routing` (dados:
+seed 1:1 do roteamento, idempotente) e `llm.0003_activate_group_prompts`
+(dados: promove para v3 os 16 prompts alterados — `llm1.system`,
+`llm2.system` e os 14 `proc.*.llm2.user` — e cria em v1 os 2 de
+`nao_catalogado`, em banco já populado; `ATTACHMENT_VERIFICATION`
+intacto; no-op em banco vazio) — o passo `migrate` do deploy é
+**obrigatório**; `seed_prompts` roda como rede de segurança (33
+templates; é no-op para nomes já ativos, por isso a migration). Catálogo
+segue code-first com 14 perfis (`seed_procedure_catalog` só valida).
+Specs promovidas em 7 capacidades (`case-management`, `intake-nir`,
+`llm-pipeline`, `doctor-decision`, `scheduling`, `dashboard`,
+`case-reappearance`).
+
+- **Entrada NIR (BREAKING de UI)**: upload, reenvio corrigido e revisão
+  de divergência passam a operar com **1 grupo SUREM**
+  (`cardiologia`, `angioplastia_membros`, `arteriografia`,
+  `filtro_veia_cava`, `implante_permicath`, `neurointervencao`,
+  `radiointervencao` catch-all) em vez do select dos 14 procedimentos;
+  `Case.declared_group` é gravado no envio; «Casos em Processamento»
+  filtra por grupo. Casos históricos sem `declared_group` seguem o
+  caminho legado.
+- **LLM1 / reconciliação**: schemas por grupo; o prompt classifica os
+  procedimentos específicos (arteriografias diagnósticas não-cerebrais →
+  `art_perif`; lista múltiplos procedimentos) ou `nao_catalogado` +
+  `procedimento_nao_catalogado_nome` (vira `CaseProcedure.custom_label`);
+  múltiplos intra-grupo passam sem divergência; fora do grupo ou sem
+  detecção o caso retém em `LLM_EXTRACTING`; na re-extração sem
+  procedimento compatível, **fallback catch-all** (`nao_catalogado` sob
+  `radiointervencao`).
+- **Policy / LLM2 / médico**: 3º estado explícito `sem_recomendacao` para
+  `nao_catalogado` (nunca `recomenda_aceitar` inventada; requisitos
+  gerais informativos preservados; decisão médica normal aprovar/negar;
+  negativa final segura); detalhe médico exibe grupo informado +
+  `custom_label` + badge «Sem recomendação».
+- **Roteamento médico M:N editável no Admin**: `ProcedureSpecialtyRouting`
+  (`procedure_type` ↔ `DoctorSpecialty`) com seed inicial 1:1 ajustando
+  `angio_carotidas → neuro`, `flebografia → radio` e `nao_catalogado →
+  radio`; `DoctorAccess`, contadores e filas médicas consomem a tabela
+  (proteção anti-órfão no Admin e fallback defensivo para `radio`).
+- **Agendador / Dashboard / reapresentação**: filtros combinados (grupo +
+  procedimento) e quebra por grupo no Dashboard; `nao_catalogado` sai do
+  casamento automático de reapresentação/prior-case; manual do usuário
+  atualizado.
+- **Operação (runbook)**: pós-deploy esperado — 33 prompts ativos (16 em
+  v3, 2 em v1), 15 linhas em `ProcedureSpecialtyRouting`, smoke de um
+  caso `nao_catalogado` exibindo «Sem recomendação».
+- **Rollback (runbook §4.2) — atenção**: as 3 migrations têm reverso
+  no-op. A imagem N-1 (v0.1.32) lê o prompt ativo por nome com
+  `extra="forbid"` e **não conhece** `ProcedureSpecialtyRouting`,
+  `declared_group` nem `sem_recomendacao`: além de reativar as versões
+  anteriores dos prompts (como na 0.1.32), casos novos criados com
+  `declared_group` e sem `CaseProcedure` declarado **não aparecem** nas
+  filas da v0.1.32 — em rollback, evitar criar casos novos até voltar à
+  v0.1.33.
+
 ## [0.1.32] — 2026-12-01
 
 **Exames realizados com datas, do mais recente para o mais antigo

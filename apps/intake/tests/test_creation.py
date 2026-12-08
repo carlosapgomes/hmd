@@ -16,7 +16,7 @@ texto — o caminho inline em si é coberto em test_tasks.py.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -26,12 +26,12 @@ from django.urls import reverse
 from apps.accounts.models import User
 from apps.cases.events import CaseEventType
 from apps.cases.models import Case, CaseDocument, CaseEvent, CaseProcedure, CaseStatus
-from apps.cases.procedures import set_declared_procedures
 from apps.intake.services import create_case_with_documents, submit_report_batch
 
 NIR_ROLE = "nir"
 DOCTOR_ROLE = "doctor"
-ANGIO_TYPE = "art_perif"
+ARTERIO_GROUP = "arteriografia"
+CARDIO_GROUP = "cardiologia"
 
 
 @pytest.fixture(autouse=True)
@@ -74,11 +74,12 @@ def test_single_case_primitive_single_document_and_type(
         user=nir_user,
         role=NIR_ROLE,
         file=uploaded,
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
     )
 
     assert case.status == CaseStatus.NEW
     assert case.created_by == nir_user
+    assert case.declared_group == ARTERIO_GROUP
     documents = list(case.documents.all())
     assert len(documents) == 1
     assert documents[0].position == 1
@@ -87,12 +88,12 @@ def test_single_case_primitive_single_document_and_type(
     assert documents[0].uploaded_by == nir_user
     assert (documents[0].file.name or "").startswith(f"case_documents/{case.case_id}/")
 
-    declared_rows = CaseProcedure.objects.filter(case=case, declared_by_nir=True)
-    assert {row.procedure_type for row in declared_rows} == {ANGIO_TYPE}
+    assert CaseProcedure.objects.filter(case=case).count() == 0
     event = case.events.get(event_type=CaseEventType.CASE_PROCEDURES_DECLARED)
     assert event.actor == nir_user
     assert event.actor_role == NIR_ROLE
-    assert event.payload == {"procedure_types": [ANGIO_TYPE]}
+    assert event.payload == {"declared_group": ARTERIO_GROUP}
+    assert case.events.filter(event_type=CaseEventType.CASE_PROCEDURE_REVIEW_ENABLED).exists()
 
 
 @pytest.mark.django_db
@@ -104,7 +105,7 @@ def test_single_case_primitive_new_fields_defaults(
         user=nir_user,
         role=NIR_ROLE,
         file=pdf_factory(),
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
     )
 
     assert case.status == CaseStatus.NEW
@@ -123,7 +124,7 @@ def test_single_case_primitive_rejects_non_pdf(
             user=nir_user,
             role=NIR_ROLE,
             file=pdf_factory(name="imagem.png", content_type="image/png"),
-            procedure_type=ANGIO_TYPE,
+            declared_group=ARTERIO_GROUP,
         )
 
     _assert_nothing_persisted()
@@ -139,7 +140,7 @@ def test_single_case_primitive_rejects_extension(
             user=nir_user,
             role=NIR_ROLE,
             file=pdf_factory(name="relatorio.txt"),
-            procedure_type=ANGIO_TYPE,
+            declared_group=ARTERIO_GROUP,
         )
 
     _assert_nothing_persisted()
@@ -149,13 +150,13 @@ def test_single_case_primitive_rejects_extension(
 def test_single_case_primitive_rejects_absent_type(
     nir_user: User, pdf_factory: Callable[..., SimpleUploadedFile]
 ) -> None:
-    """R2: tipo ausente é rejeitado sem criar nada."""
-    with pytest.raises(ValueError, match="único tipo"):
+    """R2: grupo ausente é rejeitado sem criar nada."""
+    with pytest.raises(ValueError, match="único grupo"):
         create_case_with_documents(
             user=nir_user,
             role=NIR_ROLE,
             file=pdf_factory(),
-            procedure_type="",
+            declared_group="",
         )
 
     _assert_nothing_persisted()
@@ -165,13 +166,13 @@ def test_single_case_primitive_rejects_absent_type(
 def test_single_case_primitive_rejects_invalid_type(
     nir_user: User, pdf_factory: Callable[..., SimpleUploadedFile]
 ) -> None:
-    """R2: tipo fora do catálogo rejeita nomeando o tipo, sem criar nada."""
+    """R2: grupo fora do catálogo rejeita nomeando o grupo, sem criar nada."""
     with pytest.raises(ValueError, match="fora do catálogo"):
         create_case_with_documents(
             user=nir_user,
             role=NIR_ROLE,
             file=pdf_factory(),
-            procedure_type="procedimento_inexistente",
+            declared_group="grupo_inexistente",
         )
 
     _assert_nothing_persisted()
@@ -195,7 +196,7 @@ def test_single_case_primitive_file_over_size_limit(
                 user=nir_user,
                 role=NIR_ROLE,
                 file=big_file,
-                procedure_type=ANGIO_TYPE,
+                declared_group=ARTERIO_GROUP,
             )
 
     _assert_nothing_persisted()
@@ -211,7 +212,7 @@ def test_single_case_primitive_invalid_attachment_rejects_all(
             user=nir_user,
             role=NIR_ROLE,
             file=pdf_factory(),
-            procedure_type=ANGIO_TYPE,
+            declared_group=ARTERIO_GROUP,
             attachments=[_attachment("diagrama.gif", "image/gif")],
         )
 
@@ -233,7 +234,7 @@ def test_submit_batch_creates_one_case_per_pdf(
         user=nir_user,
         role=NIR_ROLE,
         files=files,
-        procedure_type=ANGIO_TYPE,
+        declared_group=CARDIO_GROUP,
     )
 
     assert errors == []
@@ -242,9 +243,8 @@ def test_submit_batch_creates_one_case_per_pdf(
     assert [case.documents.get().original_filename for case in cases] == ["a.pdf", "b.pdf"]
     for case in cases:
         assert case.documents.count() == 1
-        assert {row.procedure_type for row in case.procedures.filter(declared_by_nir=True)} == {
-            ANGIO_TYPE
-        }
+        assert case.declared_group == CARDIO_GROUP
+        assert CaseProcedure.objects.filter(case=case).count() == 0
 
 
 @pytest.mark.django_db
@@ -263,7 +263,7 @@ def test_submit_batch_invalid_file_rejects_only_it(
         user=nir_user,
         role=NIR_ROLE,
         files=files,
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
     )
 
     assert [case.documents.get().original_filename for case in cases] == ["a.pdf", "b.pdf"]
@@ -275,17 +275,17 @@ def test_submit_batch_invalid_file_rejects_only_it(
 def test_submit_batch_absent_type_rejects_all(
     nir_user: User, pdf_factory: Callable[..., SimpleUploadedFile]
 ) -> None:
-    """R1: tipo ausente rejeita o lote inteiro (nenhum caso criado)."""
+    """R1: grupo ausente rejeita o lote inteiro (nenhum caso criado)."""
     cases, errors = submit_report_batch(
         user=nir_user,
         role=NIR_ROLE,
         files=[pdf_factory(), pdf_factory()],
-        procedure_type="",
+        declared_group="",
     )
 
     assert cases == []
     assert len(errors) == 1
-    assert "único tipo" in errors[0]
+    assert "único grupo" in errors[0]
     _assert_nothing_persisted()
 
 
@@ -293,12 +293,12 @@ def test_submit_batch_absent_type_rejects_all(
 def test_submit_batch_invalid_type_rejects_all(
     nir_user: User, pdf_factory: Callable[..., SimpleUploadedFile]
 ) -> None:
-    """R1/cenário spec: tipo fora do catálogo rejeita o lote inteiro."""
+    """R1/cenário spec: grupo fora do catálogo rejeita o lote inteiro."""
     cases, errors = submit_report_batch(
         user=nir_user,
         role=NIR_ROLE,
         files=[pdf_factory()],
-        procedure_type="procedimento_inexistente",
+        declared_group="grupo_inexistente",
     )
 
     assert cases == []
@@ -316,7 +316,7 @@ def test_submit_batch_empty_rejects(
         user=nir_user,
         role=NIR_ROLE,
         files=[],
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
     )
 
     assert cases == []
@@ -337,7 +337,7 @@ def test_submit_batch_count_limit_rejects_all(
             user=nir_user,
             role=NIR_ROLE,
             files=files,
-            procedure_type=ANGIO_TYPE,
+            declared_group=ARTERIO_GROUP,
         )
 
     assert cases == []
@@ -358,7 +358,7 @@ def test_submit_batch_total_size_limit_rejects_all(
             user=nir_user,
             role=NIR_ROLE,
             files=files,
-            procedure_type=ANGIO_TYPE,
+            declared_group=ARTERIO_GROUP,
         )
 
     assert cases == []
@@ -376,7 +376,7 @@ def test_submit_batch_single_pdf_attachments_saved(
         user=nir_user,
         role=NIR_ROLE,
         files=[pdf_factory()],
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
         attachments=[_attachment("foto.jpg")],
     )
 
@@ -394,7 +394,7 @@ def test_submit_batch_single_pdf_invalid_attachment_aborts(
         user=nir_user,
         role=NIR_ROLE,
         files=[pdf_factory()],
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
         attachments=[_attachment("diagrama.gif", "image/gif")],
     )
 
@@ -414,7 +414,7 @@ def test_submit_batch_multi_pdf_with_attachments_creates_without_attachments(
         user=nir_user,
         role=NIR_ROLE,
         files=[pdf_factory(), pdf_factory()],
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
         attachments=[_attachment("foto.jpg")],
     )
 
@@ -432,28 +432,22 @@ def test_submit_batch_persistence_failure_preserves_earlier_cases(
 ) -> None:
     """R1/cenário spec: exceção de persistência no 2º caso vira erro por
     arquivo (nome + "erro interno") e o 1º caso permanece criado e íntegro."""
-    real = set_declared_procedures
+    real = CaseDocument.save
     calls = {"count": 0}
 
-    def _flaky(
-        case: Case,
-        procedure_types: Iterable[str],
-        *,
-        user: User | None,
-        role: str | None,
-    ) -> None:
+    def _flaky(self: CaseDocument, *args: object, **kwargs: object) -> None:
         calls["count"] += 1
         if calls["count"] == 2:
             raise RuntimeError("falha simulada de persistência")
-        real(case, procedure_types, user=user, role=role)
+        real(self, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr("apps.intake.services.set_declared_procedures", _flaky)
+    monkeypatch.setattr("apps.intake.services.CaseDocument.save", _flaky)
 
     cases, errors = submit_report_batch(
         user=nir_user,
         role=NIR_ROLE,
         files=[pdf_factory(name="a.pdf"), pdf_factory(name="b.pdf")],
-        procedure_type=ANGIO_TYPE,
+        declared_group=ARTERIO_GROUP,
     )
 
     assert [case.documents.get().original_filename for case in cases] == ["a.pdf"]
@@ -483,16 +477,16 @@ def test_upload_flow_via_view(
     assert response.status_code == 200
     body = response.content.decode()
     assert 'name="documents"' in body
-    assert 'name="procedure_type"' in body
+    assert 'name="declared_group"' in body
     assert 'type="radio"' not in body
-    assert "Arteriografia periférica" in body
-    assert 'value="cat_cardiaco"' in body
+    assert "Arteriografia" in body
+    assert 'value="cardiologia"' in body
 
     response = client.post(
         url,
         {
             "documents": [pdf_factory()],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
         },
         follow=True,
     )
@@ -502,9 +496,8 @@ def test_upload_flow_via_view(
     assert case.status == CaseStatus.NEW
     assert case.created_by == nir_user
     assert case.documents.count() == 1
-    assert {row.procedure_type for row in case.procedures.filter(declared_by_nir=True)} == {
-        ANGIO_TYPE
-    }
+    assert case.declared_group == ARTERIO_GROUP
+    assert CaseProcedure.objects.filter(case=case).count() == 0
     assert "criado com sucesso" in response.content.decode()
     assert response.redirect_chain[-1][0].endswith(
         reverse("intake:case_detail", args=[str(case.case_id)])
@@ -524,7 +517,7 @@ def test_upload_flow_flash_uses_display_reference(
 
     response = client.post(
         reverse("intake:home"),
-        {"documents": [pdf_factory()], "procedure_type": ANGIO_TYPE},
+        {"documents": [pdf_factory()], "declared_group": ARTERIO_GROUP},
         follow=True,
     )
 
@@ -554,7 +547,7 @@ def test_upload_flow_flash_prefers_agency_record_number(
 
     response = client.post(
         reverse("intake:home"),
-        {"documents": [pdf_factory()], "procedure_type": ANGIO_TYPE},
+        {"documents": [pdf_factory()], "declared_group": ARTERIO_GROUP},
         follow=True,
     )
 
@@ -584,7 +577,7 @@ def test_batch_result_alert_uses_display_reference(
 
     response = client.post(
         reverse("intake:home"),
-        {"documents": [pdf_factory(), pdf_factory()], "procedure_type": ANGIO_TYPE},
+        {"documents": [pdf_factory(), pdf_factory()], "declared_group": ARTERIO_GROUP},
     )
 
     assert response.status_code == 200
@@ -612,7 +605,7 @@ def test_upload_invalid_file_shows_result_with_error(
         url,
         {
             "documents": [pdf_factory(name="foto.jpg", content_type="image/jpeg")],
-            "procedure_type": ANGIO_TYPE,
+            "declared_group": ARTERIO_GROUP,
         },
     )
 

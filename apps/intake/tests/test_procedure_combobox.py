@@ -31,22 +31,22 @@ from django.test import Client, override_settings
 from django.urls import reverse
 
 from apps.accounts.models import User
-from apps.cases.models import Case, CaseStatus
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.models import Case, CaseProcedure, CaseStatus
+from apps.cases.procedure_catalog import PROCEDURE_GROUPS
 from apps.intake.forms import CorrectedResubmissionForm, IntakeUploadForm
 
 NIR_ROLE = "nir"
 DOCTOR_ROLE = "doctor"
 SYSTEM_ROLE = "system"
-ANGIO_TYPE = "art_perif"
-CARDIO_TYPE = "cat_cardiaco"
+ARTERIO_GROUP = "arteriografia"
+CARDIO_GROUP = "cardiologia"
 REASON = "laudo com dados divergentes do exame original"
 
 SEARCH_HINT_ID = "procedure-type-search-hint"
 SEARCH_HINT_TEXT = "Busca ignora acentos e busca por nome ou código."
-EMPTY_CHOICE_LABEL = "Selecione o tipo de procedimento…"
-PROCEDURE_LABEL_ID = "id_procedure_type_label"
-PROCEDURE_SELECT_ID = "id_procedure_type"
+EMPTY_CHOICE_LABEL = "Selecione o grupo de procedimento…"
+PROCEDURE_LABEL_ID = "id_declared_group_label"
+PROCEDURE_SELECT_ID = "id_declared_group"
 
 COMBOBOX_CSS_SELECTORS = (
     ".procedure-combobox",
@@ -94,9 +94,9 @@ def _cleaned_case(*, created_by: User, doctor: User) -> Case:
 
 
 def _select_tag(html: str) -> str:
-    """Tag ``<select name="procedure_type">`` do controle canônico."""
-    match = re.search(r'<select[^>]*name="procedure_type"[^>]*>', html)
-    assert match is not None, "select canônico de procedure_type ausente"
+    """Tag ``<select name="declared_group">`` do controle canônico."""
+    match = re.search(r'<select[^>]*name="declared_group"[^>]*>', html)
+    assert match is not None, "select canônico de declared_group ausente"
     return match.group(0)
 
 
@@ -123,99 +123,98 @@ def _procedure_label_tag(html: str) -> str:
 # ── Form: select canônico com as mesmas choices/validação do radio ──
 
 
-def test_form_procedure_type_is_canonical_select() -> None:
-    """R1/R3: o tipo é ``ChoiceField`` com widget ``Select`` (não radio),
-    choices = vazio + os 14 perfis do catálogo na ordem canônica."""
+def test_form_declared_group_is_canonical_select() -> None:
+    """R1/R3: o grupo é ``ChoiceField`` com widget ``Select`` (não radio),
+    choices = vazio + os 7 grupos SUREM na ordem canônica."""
     form = IntakeUploadForm()
 
-    field = form.fields["procedure_type"]
+    field = form.fields["declared_group"]
     assert isinstance(field, forms.ChoiceField)
     assert isinstance(field.widget, forms.Select)
     assert not isinstance(field.widget, forms.RadioSelect)
     assert field.required is True
-    assert "um tipo por envio" in str(field.help_text).lower()
+    assert "um grupo por envio" in str(field.help_text).lower()
+    assert "procedure_type" not in form.fields
     assert "procedure_types" not in form.fields
     choices = list(cast(Any, field).choices)
     assert choices == [
         ("", EMPTY_CHOICE_LABEL),
-        *((profile.procedure_type, profile.label) for profile in PROCEDURE_PROFILES),
+        *((group.slug, group.label) for group in PROCEDURE_GROUPS),
     ]
 
 
-def test_form_includes_neurointerv_after_art_cerebral() -> None:
-    """S1/R10: a neurointervenção entra no select com o label canônico,
-    imediatamente após a arteriografia cerebral."""
+def test_form_includes_all_seven_surem_groups() -> None:
+    """R1: o select inclui exatamente os 7 grupos SUREM com seus labels canônicos."""
     form = IntakeUploadForm()
 
-    choices = list(cast(Any, form.fields["procedure_type"]).choices)
-    values = [value for value, _ in choices]
-    assert "neurointerv" in values
-    assert values.index("neurointerv") == values.index("art_cerebral") + 1
+    choices = list(cast(Any, form.fields["declared_group"]).choices)
+    values = [value for value, _ in choices if value]
+    assert len(values) == 7
+    assert "neurointervencao" in values
     by_value = dict(choices)
-    assert by_value["neurointerv"] == (
-        "Neurointervenção (embolização de aneurisma ou malformação vascular intracraniana)"
-    )
+    assert by_value["neurointervencao"] == "Neurointervenção"
+    assert by_value["radiointervencao"] == "Radiointervenção"
 
 
-def test_form_procedure_type_rendered_as_select_without_js() -> None:
+def test_form_declared_group_rendered_as_select_without_js() -> None:
     """R2 (sem JS): o campo renderiza um ``<select>`` canônico submetível —
-    vazio explícito (sem default para o 1º tipo), marcador do combobox e
+    vazio explícito (sem default para o 1º grupo), marcador do combobox e
     placeholder decorativo; nenhum radio e nenhum alias de busca."""
     form = IntakeUploadForm()
 
-    rendered = str(form["procedure_type"])
-    assert 'name="procedure_type"' in rendered
+    rendered = str(form["declared_group"])
+    assert 'name="declared_group"' in rendered
     assert "<select" in rendered
     assert 'type="radio"' not in rendered
     assert "data-procedure-combobox" in rendered
     assert "data-search-aliases" not in rendered
-    assert rendered.count("<option") == len(PROCEDURE_PROFILES) + 1
+    assert rendered.count("<option") == len(PROCEDURE_GROUPS) + 1
     empty_tag = _option_tag(rendered, "")
     assert "selected" in empty_tag
-    for profile in PROCEDURE_PROFILES:
-        tag = _option_tag(rendered, profile.procedure_type)
+    for group in PROCEDURE_GROUPS:
+        tag = _option_tag(rendered, group.slug)
         assert "selected" not in tag
-        assert profile.label in rendered
+        assert group.label in rendered
 
 
-def test_form_procedure_type_validation_texts_unchanged() -> None:
-    """R2: vazio/ausente e valor fora do catálogo rejeitam com o mesmo
-    texto do ChoiceField de antes (radio → select não muda a validação)."""
-    missing = IntakeUploadForm(data={"procedure_type": ""})
+def test_form_declared_group_validation_texts_unchanged() -> None:
+    """R2: vazio/ausente e valor fora dos 7 grupos rejeitam com o mesmo
+    texto do ChoiceField."""
+    missing = IntakeUploadForm(data={"declared_group": ""})
     assert not missing.is_valid()
-    assert "Este campo é obrigatório." in str(missing.errors["procedure_type"])
+    assert "Este campo é obrigatório." in str(missing.errors["declared_group"])
 
     absent = IntakeUploadForm(data={})
     assert not absent.is_valid()
-    assert "Este campo é obrigatório." in str(absent.errors["procedure_type"])
+    assert "Este campo é obrigatório." in str(absent.errors["declared_group"])
 
-    invalid = IntakeUploadForm(data={"procedure_type": "procedimento_inexistente"})
+    invalid = IntakeUploadForm(data={"declared_group": "grupo_inexistente"})
     assert not invalid.is_valid()
-    assert "não é uma das escolhas disponíveis" in str(invalid.errors["procedure_type"])
+    assert "não é uma das escolhas disponíveis" in str(invalid.errors["declared_group"])
 
-    # Texto livre (label ou sinônimo) nunca é valor canônico (R3).
-    for free_text in ("Cateterismo cardíaco", "cateterismo", "texto sem match"):
-        form = IntakeUploadForm(data={"procedure_type": free_text})
+    # Texto livre ou código de procedimento individual nunca é grupo válido (R1).
+    for free_text in ("Cardiologia", "cat_cardiaco", "texto sem match"):
+        form = IntakeUploadForm(data={"declared_group": free_text})
         assert not form.is_valid(), free_text
-        assert "não é uma das escolhas disponíveis" in str(form.errors["procedure_type"])
+        assert "não é uma das escolhas disponíveis" in str(form.errors["declared_group"])
 
-    valid = IntakeUploadForm(data={"procedure_type": CARDIO_TYPE})
+    valid = IntakeUploadForm(data={"declared_group": CARDIO_GROUP})
     assert valid.is_valid()
-    assert valid.cleaned_data["procedure_type"] == CARDIO_TYPE
+    assert valid.cleaned_data["declared_group"] == CARDIO_GROUP
 
 
 def test_corrected_form_inherits_canonical_select() -> None:
     """R2: o reenvio corrigido herda o mesmo select canônico (sem radio)."""
     form = CorrectedResubmissionForm()
 
-    field = form.fields["procedure_type"]
+    field = form.fields["declared_group"]
     assert isinstance(field, forms.ChoiceField)
     assert isinstance(field.widget, forms.Select)
     assert field.required is True
     choices = list(cast(Any, field).choices)
     assert choices == [
         ("", EMPTY_CHOICE_LABEL),
-        *((profile.procedure_type, profile.label) for profile in PROCEDURE_PROFILES),
+        *((group.slug, group.label) for group in PROCEDURE_GROUPS),
     ]
 
 
@@ -237,14 +236,14 @@ def test_home_renders_combobox_select_hint_and_script(client: Client, nir_user: 
     assert "data-procedure-combobox" in select
     assert "data-search-aliases" not in body
     assert 'type="radio"' not in body
-    assert 'name="procedure_type"' in body
+    assert 'name="declared_group"' in body
     assert "js/procedure_combobox.js" in body
     assert f'id="{SEARCH_HINT_ID}"' in body
     assert SEARCH_HINT_TEXT in body
     assert "sinônimo" not in body.lower()
-    for profile in PROCEDURE_PROFILES:
-        assert f'value="{profile.procedure_type}"' in body
-        assert profile.label in body
+    for group in PROCEDURE_GROUPS:
+        assert f'value="{group.slug}"' in body
+        assert group.label in body
     # Slice 001 preservado: zona + preview intactos.
     for token in ('id="upload-zone"', 'id="upload-preview"', 'id="file-list"'):
         assert token in body, f"marcador do slice 001 ausente: {token}"
@@ -286,7 +285,7 @@ def test_home_label_has_stable_id_and_native_for(client: Client, nir_user: User)
     assert f'id="{PROCEDURE_LABEL_ID}"' in label
     assert f'for="{PROCEDURE_SELECT_ID}"' in label
     assert f'id="{PROCEDURE_SELECT_ID}"' in _select_tag(body)
-    assert "Tipo de procedimento" in body
+    assert "Grupo de procedimento (SUREM)" in body
 
 
 @pytest.mark.django_db
@@ -407,14 +406,13 @@ def test_home_post_valid_type_creates_case(
 
     response = client.post(
         reverse("intake:home"),
-        {"documents": [pdf_factory()], "procedure_type": CARDIO_TYPE},
+        {"documents": [pdf_factory()], "declared_group": CARDIO_GROUP},
     )
 
     assert response.status_code == 302
     case = Case.objects.get()
-    assert {row.procedure_type for row in case.procedures.filter(declared_by_nir=True)} == {
-        CARDIO_TYPE
-    }
+    assert case.declared_group == CARDIO_GROUP
+    assert CaseProcedure.objects.filter(case=case).count() == 0
     assert response["Location"] == reverse("intake:case_detail", args=[case.case_id])
 
 
@@ -431,7 +429,7 @@ def test_home_post_empty_type_rerenders_with_accessible_error(
 
     response = client.post(
         reverse("intake:home"),
-        {"documents": [pdf_factory()], "procedure_type": ""},
+        {"documents": [pdf_factory()], "declared_group": ""},
     )
 
     assert response.status_code == 200
@@ -440,8 +438,8 @@ def test_home_post_empty_type_rerenders_with_accessible_error(
     assert "Este campo é obrigatório." in body
     select = _select_tag(body)
     assert 'aria-invalid="true"' in select
-    assert "id_procedure_type_error" in select
-    assert 'id="id_procedure_type_error"' in body
+    assert "id_declared_group_error" in select
+    assert 'id="id_declared_group_error"' in body
     assert 'role="alert"' in body
     assert f'id="{SEARCH_HINT_ID}"' in body
 
@@ -458,7 +456,7 @@ def test_home_post_unmatched_text_rerenders_with_accessible_error(
 
     response = client.post(
         reverse("intake:home"),
-        {"documents": [pdf_factory()], "procedure_type": "texto sem match"},
+        {"documents": [pdf_factory()], "declared_group": "texto sem match"},
     )
 
     assert response.status_code == 200
@@ -467,7 +465,7 @@ def test_home_post_unmatched_text_rerenders_with_accessible_error(
     assert "não é uma das escolhas disponíveis" in body
     select = _select_tag(body)
     assert 'aria-invalid="true"' in select
-    assert "id_procedure_type_error" in select
+    assert "id_declared_group_error" in select
 
 
 @pytest.mark.django_db
@@ -487,7 +485,7 @@ def test_resubmit_post_valid_type_creates_linked_case(
         url,
         {
             "documents": [pdf_factory()],
-            "procedure_type": CARDIO_TYPE,
+            "declared_group": CARDIO_GROUP,
             "correction_reason": REASON,
         },
     )
@@ -495,9 +493,8 @@ def test_resubmit_post_valid_type_creates_linked_case(
     assert response.status_code == 302
     new_case = Case.objects.exclude(pk=original.pk).get()
     assert new_case.corrects_case_id == original.case_id
-    assert {row.procedure_type for row in new_case.procedures.filter(declared_by_nir=True)} == {
-        CARDIO_TYPE
-    }
+    assert new_case.declared_group == CARDIO_GROUP
+    assert CaseProcedure.objects.filter(case=new_case).count() == 0
     assert response["Location"] == reverse("intake:case_detail", args=[new_case.case_id])
 
 
@@ -520,7 +517,7 @@ def test_resubmit_post_empty_type_rerenders_with_accessible_error(
         url,
         {
             "documents": [pdf_factory()],
-            "procedure_type": "",
+            "declared_group": "",
             "correction_reason": REASON,
         },
     )
@@ -531,7 +528,7 @@ def test_resubmit_post_empty_type_rerenders_with_accessible_error(
     assert "Este campo é obrigatório." in body
     select = _select_tag(body)
     assert 'aria-invalid="true"' in select
-    assert "id_procedure_type_error" in select
+    assert "id_declared_group_error" in select
     assert 'role="alert"' in body
 
 
@@ -553,7 +550,7 @@ def test_resubmit_post_unmatched_text_rerenders_without_new_case(
         url,
         {
             "documents": [pdf_factory()],
-            "procedure_type": "texto sem match",
+            "declared_group": "texto sem match",
             "correction_reason": REASON,
         },
     )

@@ -55,7 +55,7 @@ from apps.cases.models import (
     CaseStatus,
     DetectionStatus,
 )
-from apps.cases.procedure_catalog import get_procedure_profile
+from apps.cases.procedure_catalog import get_procedure_group, get_procedure_profile
 from apps.cases.procedure_review import (
     PROCEDURE_REVIEW_VERSION,
     REVIEW_LOCK_CONTEXT,
@@ -169,15 +169,21 @@ def _validate_single_document(uploaded_files: list[UploadedFile[Any]]) -> None:
 
 
 def _validate_declared_type(procedure_type: str) -> None:
-    """Valida o tipo ÚNICO declarado do envio: presente e no catálogo (R2).
-
-    Tipo ausente → erro nomeado; fora do catálogo →
-    ``get_procedure_profile`` levanta ``KeyError`` nomeando o tipo.
-    """
+    """Valida o tipo ÚNICO declarado do envio: presente e no catálogo (legado)."""
     if not procedure_type:
         raise IntakeValidationError("Informe um único tipo de procedimento do relatório.")
     try:
         get_procedure_profile(procedure_type)
+    except KeyError as exc:
+        raise IntakeValidationError(str(exc)) from None
+
+
+def _validate_declared_group(declared_group: str) -> None:
+    """Valida o grupo SUREM ÚNICO declarado do envio contra ``PROCEDURE_GROUPS`` (R2)."""
+    if not declared_group:
+        raise IntakeValidationError("Informe um único grupo de procedimento do relatório.")
+    try:
+        get_procedure_group(declared_group)
     except KeyError as exc:
         raise IntakeValidationError(str(exc)) from None
 
@@ -196,37 +202,27 @@ def submit_report_batch(
     user: User,
     role: str | None,
     files: Iterable[UploadedFile[Any]],
-    procedure_type: str,
+    declared_group: str = "",
+    procedure_type: str = "",
     attachments: Sequence[UploadedFile[Any]] = (),
 ) -> tuple[list[Case], list[str]]:
-    """Envia 1–N PDFs (um relatório por PDF) declarando um tipo único (R1/D1).
+    """Envia 1–N PDFs (um relatório por PDF) declarando um grupo SUREM único (R2).
 
-    Molde ats-web (design D1), na ordem exata:
-
-    1. Guard ``INTAKE_ENABLED`` (fail-closed, topo);
-    2. Tipo único do lote (ausente/fora do catálogo → ``([], [erro])``);
-    3. Limites do lote (vazio/contagem/tamanho total → ``([], [erro])``);
-    4. Anexos (se houver): ``validate_attachments(.., pdf_count=len(files))`` —
-       com >1 PDF o erro é NÃO-bloqueante (casos criados sem anexos); com
-       exatamente 1 PDF anexo inválido ABORTA o envio inteiro;
-    5. Loop por arquivo: arquivo inválido vira erro nomeado e os demais seguem;
-       arquivo válido cria um caso próprio (transação independente);
-    6. Fim: com exatamente 1 PDF e anexos válidos, os anexos vão para o caso.
-
-    Falha de persistência num caso do lote é capturada no loop (D1) e vira erro
-    por arquivo, preservando os casos já criados — sem 500 silencioso.
-
-    Returns:
-        ``(cases, errors)``: os casos criados (na ordem dos arquivos válidos) e
-        as mensagens de erro (nomeando o arquivo ou o limite violado).
+    Aceita ``declared_group`` como caminho principal e ``procedure_type`` apenas
+    como fallback legado para callers de outros apps antes do slice 004.
     """
     _assert_intake_enabled()
     uploaded_files = list(files)
     attachment_files = list(attachments)
 
-    # 2. Tipo único do lote — sem tipo válido, nenhum caso é criado.
+    # 2. Grupo único do lote — sem grupo/tipo válido, nenhum caso é criado.
     try:
-        _validate_declared_type(procedure_type)
+        if declared_group:
+            _validate_declared_group(declared_group)
+        elif procedure_type:
+            _validate_declared_type(procedure_type)
+        else:
+            _validate_declared_group("")
     except IntakeValidationError as exc:
         return [], [str(exc)]
 
@@ -257,6 +253,7 @@ def submit_report_batch(
                 user=user,
                 role=role,
                 file=uploaded_file,
+                declared_group=declared_group,
                 procedure_type=procedure_type,
                 attachments=attachment_files if carries_attachments else (),
             )
@@ -280,38 +277,30 @@ def create_case_with_documents(
     user: User,
     role: str | None,
     file: UploadedFile[Any],
-    procedure_type: str,
+    declared_group: str = "",
+    procedure_type: str = "",
     attachments: Sequence[UploadedFile[Any]] = (),
     corrects_case: Case | None = None,
     correction_reason: str = "",
     correction_created_by: User | None = None,
 ) -> Case:
-    """Cria atomicamente um caso em NEW com 1 documento e 1 tipo (R2, primitiva).
+    """Cria atomicamente um caso em NEW com 1 documento e grupo SUREM declarado (R2).
 
-    Primitiva de **caso único** compartilhada pelas três entradas (D2): valida
-    TUDO antes de persistir (o PDF via ``_validate_document_file``, o tipo único
-    via ``_validate_declared_type`` e — quando houver — os anexos via
-    ``validate_attachments(.., pdf_count=1)``, fonte única nova de
-    apps/attachments). No sucesso, numa transação única: ``Case(NEW,
-    created_by=user)``, a row ``CaseDocument`` (position 1, arquivo gravado no
-    storage), as rows ``CaseAttachment`` dos anexos (arquivos gravados antes do
-    INSERT no path seguro por UUID, com ``uploaded_by=user`` e
-    ``status=pending``) e a declaração via ``set_declared_procedures`` (com
-    evento na trilha). Fora da transação, o processamento é disparado via
-    ``enqueue_case_processing`` (inline em dev/teste ou enqueue no cluster pdf —
-    D7, slice 003). Em exceção após gravações físicas, remove best-effort os
-    arquivos já escritos (o rollback do banco não reverte o filesystem).
-
-    Os kwargs aditivos ``attachments`` (design D2) e ``corrects_case``/
-    ``correction_reason``/``correction_created_by`` (design D4) materializam,
-    respectivamente, os anexos de evidência do caso e o vínculo de reenvio
-    corrigido — os defaults ``()``/``None``/``""`` preservam o comportamento do
-    change 04 (criação pura — regressão coberta por teste).
+    Quando ``declared_group`` é informado (caminho principal, D4), grava
+    ``Case.declared_group`` e registra ``CASE_PROCEDURES_DECLARED`` na trilha
+    sem criar ``CaseProcedure`` artificial (materialização ocorre pós-LLM1).
+    Mantém ``procedure_type`` opcional apenas para compatibilidade legada de
+    testes de outros apps durante a transição antes do slice 004.
     """
     _assert_intake_enabled()
     attachment_files = list(attachments)
     _validate_document_file(file)
-    _validate_declared_type(procedure_type)
+    if declared_group:
+        _validate_declared_group(declared_group)
+    elif procedure_type:
+        _validate_declared_type(procedure_type)
+    else:
+        _validate_declared_group("")
     # Anexo inválido rejeita TUDO antes de qualquer gravação (nem caso, nem
     # documentos) — validação pura, sem efeito (R2/D2).
     validate_attachments(attachment_files, pdf_count=1)
@@ -321,6 +310,7 @@ def create_case_with_documents(
         with transaction.atomic():
             case = Case.objects.create(
                 created_by=user,
+                declared_group=declared_group,
                 corrects_case=corrects_case,
                 correction_reason=correction_reason,
                 correction_created_by=correction_created_by,
@@ -358,7 +348,17 @@ def create_case_with_documents(
                 if stored_name:
                     saved_file_names.append(stored_name)
                 attachment.save()
-            set_declared_procedures(case, (procedure_type,), user=user, role=role)
+            if declared_group:
+                CaseEvent.objects.create(
+                    case=case,
+                    event_type=CaseEventType.CASE_PROCEDURES_DECLARED,
+                    actor_type=ActorType.USER if user is not None else ActorType.SYSTEM,
+                    actor=user,
+                    actor_role=role or "",
+                    payload={"declared_group": declared_group},
+                )
+            else:
+                set_declared_procedures(case, (procedure_type,), user=user, role=role)
             # Marca prospectiva do contrato de revisão (slice 002, D1): só os
             # casos criados a partir daqui a recebem, no mesmo atomic da
             # criação — lote e reenvio corrigido herdam pela primitiva; o
@@ -842,38 +842,15 @@ def create_corrected_resubmission(
     user: User,
     role: str | None,
     file: UploadedFile[Any],
-    procedure_type: str,
     correction_reason: str,
+    declared_group: str = "",
+    procedure_type: str = "",
     attachments: Sequence[UploadedFile[Any]] = (),
 ) -> Case:
     """Cria um NOVO caso vinculado a um caso encerrado de qualquer criador (R2/D4).
 
-    Reenvio corrigido (semântica ats-web, design D4/D5; reenvio-corrigido-
-    qualquer-nir, D1): de um caso ``CLEANED`` de qualquer criador, o NIR com
-    papel ativo declara **exatamente 1 PDF**, um tipo único
-    EXPLÍCITO (nunca herdado — R3) e um motivo obrigatório; no MESMO ``atomic``
-    nasce um novo caso em ``NEW`` (pipeline completo) vinculado por
-    ``corrects_case`` com ``correction_reason``/``correction_created_by``,
-    o original ganha ``CASE_MARKED_SUPERSEDED`` (payload com o id do novo) e o
-    novo ganha ``CASE_CORRECTION_CREATED`` (payload com id do original +
-    motivo). O original NÃO muda de status nem de dados.
-
-    Validações ANTES de qualquer criação: motivo não-vazio (strip), estado
-    ``CLEANED``, o PDF único e o tipo único (fontes únicas do caso único —
-    ``_validate_document_file``/``_validate_declared_type``). Sem guarda de
-    posse (D1): qualquer papel ativo ``nir`` reenvia qualquer caso encerrado.
-    Anexos são um kwarg ADITIVO (design D2) repassado a
-    ``create_case_with_documents``, que os valida (fonte única) antes de criar
-    qualquer coisa — anexo inválido rejeita o reenvio inteiro sem efeito. O
-    enqueue do worker pdf do novo caso já acontece dentro do
-    ``create_case_with_documents`` (D7); o enqueue em cascata no atomic externo
-    é inofensivo em prod (async pós-commit pelo broker) e, em teste com
-    ``INTAKE_RUN_TASKS_INLINE=False``, é assertado — o comportamento inline é
-    desvio conhecido (design D4).
-
-    Raises:
-        IntakeValidationError: motivo/estado/PDF/tipo inválidos (nada muda).
-        AttachmentValidationError: anexo inválido (nada muda).
+    Valida motivo, estado ``CLEANED``, PDF único e grupo SUREM único (ou
+    ``procedure_type`` legado em callers pré-slice-004).
     """
     _assert_intake_enabled()
     reason = (correction_reason or "").strip()
@@ -885,13 +862,19 @@ def create_corrected_resubmission(
             f"estado atual {original_case.status!r}"
         )
     _validate_document_file(file)
-    _validate_declared_type(procedure_type)
+    if declared_group:
+        _validate_declared_group(declared_group)
+    elif procedure_type:
+        _validate_declared_type(procedure_type)
+    else:
+        _validate_declared_group("")
 
     with transaction.atomic():
         new_case = create_case_with_documents(
             user=user,
             role=role,
             file=file,
+            declared_group=declared_group,
             procedure_type=procedure_type,
             attachments=attachments,
             corrects_case=original_case,

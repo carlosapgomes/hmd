@@ -26,17 +26,15 @@ from django import forms
 from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
 
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.procedure_catalog import PROCEDURE_GROUPS, PROCEDURE_PROFILES
 
-# Ordem do registro do catálogo (code-first); labels da fonte clínica.
-# A opção vazia é o placeholder do select canônico (ui-parity-intake-detail,
-# slice 002): sem ela o navegador pré-selecionaria o 1º tipo e um envio sem
-# escolha submteria valor — vazio deve cair no "Este campo é obrigatório."
-# como o radio sem marcação. Busca do combobox restrita a label + código
-# canônico (sem sinônimos: o catálogo não tem aliases — R3 do slice).
-_PROCEDURE_TYPE_CHOICES = (
-    ("", "Selecione o tipo de procedimento…"),
-    *((profile.procedure_type, profile.label) for profile in PROCEDURE_PROFILES),
+# Ordem canônica dos 7 grupos SUREM (grupos-exames-surem, slice 003, R1).
+# A opção vazia é o placeholder do select canônico: sem ela o navegador
+# pré-selecionaria o 1º grupo e um envio sem escolha submeteria valor — vazio
+# deve cair no "Este campo é obrigatório.".
+_DECLARED_GROUP_CHOICES = (
+    ("", "Selecione o grupo de procedimento…"),
+    *((group.slug, group.label) for group in PROCEDURE_GROUPS),
 )
 
 
@@ -151,19 +149,20 @@ class IntakeUploadForm(forms.Form):
         ),
     )
     # Select canônico com progressive enhancement do combobox pesquisável
-    # (slice 002, D2): sem JS o select submete o código; com JS o input
-    # espelha nele apenas a opção confirmada (nunca texto livre). A validação
-    # é a do ChoiceField (mesmos textos do radio).
-    procedure_type = forms.ChoiceField(
-        label="Tipo de procedimento",
+    # (grupos-exames-surem, slice 003, R1): sem JS o select submete o slug do
+    # grupo SUREM; com JS o input espelha nele apenas a opção confirmada.
+    declared_group = forms.ChoiceField(
+        label="Grupo de procedimento (SUREM)",
         required=True,
-        help_text="Um tipo por envio, aplicado a todos os relatórios do lote.",
-        choices=_PROCEDURE_TYPE_CHOICES,
+        help_text="Um grupo por envio, aplicado a todos os relatórios do lote.",
+        choices=_DECLARED_GROUP_CHOICES,
         widget=forms.Select(
             attrs={
                 "class": "form-select",
                 "data-procedure-combobox": "",
-                "data-combobox-placeholder": "Digite para buscar — ex.: cateterismo, nefrostomia…",
+                "data-combobox-placeholder": (
+                    "Digite para buscar — ex.: cardiologia, neurointervenção…"
+                ),
             },
         ),
     )

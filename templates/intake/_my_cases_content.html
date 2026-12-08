@@ -30,7 +30,7 @@ paginação nesta view (a lista segue materializada).
               Nº de ocorrência: <strong>{{ item.agency_record_number }}{{ item.reference_suffix }}</strong>{% if item.patient_age is not None %} · {{ item.patient_age }} a{% endif %}{% if item.patient_gender %} · {{ item.patient_gender }}{% endif %}{% if item.origin_unit %} · 🏥 {{ item.origin_unit }}{% endif %}{% if item.transport_label %} <span class="badge rounded-pill {{ item.transport_badge_class }}">🚑 {{ item.transport_label }}</span>{% endif %}
             </div>
             <div class="small text-muted case-meta">
-              {% if item.procedure_labels %}Procedimentos: {{ item.procedure_labels|join:" · " }}{% else %}Procedimentos: —{% endif %}
+              {% if item.declared_group_label %}Grupo: <strong>{{ item.declared_group_label }}</strong>{% if item.procedure_labels %} · Procedimentos: {{ item.procedure_labels|join:" · " }}{% endif %}{% elif item.procedure_labels %}Procedimentos: {{ item.procedure_labels|join:" · " }}{% else %}Procedimentos: —{% endif %}
             </div>
           </div>
           <div class="col-md-3">
@@ -78,7 +78,7 @@ paginação nesta view (a lista segue materializada).
   </div>
   {% else %}
   <div class="text-center py-5">
-    {% if search or status_filter or procedure_type_filter %}
+    {% if search or status_filter or group_filter %}
     <p class="text-muted mb-3 fs-5">Nenhum caso encontrado para os filtros aplicados.</p>
     <a href="{% url 'intake:my_cases' %}?tab={{ current_tab }}" class="btn btn-outline-primary">Limpar filtros</a>
     {% else %}

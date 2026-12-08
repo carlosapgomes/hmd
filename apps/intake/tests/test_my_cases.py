@@ -322,7 +322,7 @@ def test_create_redirects_to_detail(
         reverse("intake:home"),
         {
             "documents": [pdf_factory(name="relatorio-sesab.pdf")],
-            "procedure_type": "art_perif",
+            "declared_group": "arteriografia",
         },
     )
 
@@ -813,7 +813,7 @@ def test_oli004_header_tabs_preserve_filters_and_other_pages_stay_clean(
     client.force_login(nir_user)
     body = client.get(
         reverse("intake:my_cases"),
-        {"q": "5040778", "status": "FAILED", "procedure_type": "cat_cardiaco"},
+        {"q": "5040778", "status": "FAILED", "group": "cardiologia"},
     ).content.decode()
 
     active_href = _nav_href(body, "Casos em Processamento")
@@ -821,7 +821,7 @@ def test_oli004_header_tabs_preserve_filters_and_other_pages_stay_clean(
     assert "tab=active" in active_href
     assert "q=5040778" in active_href
     assert "status=FAILED" in active_href
-    assert "procedure_type=cat_cardiaco" in active_href
+    assert "group=cardiologia" in active_href
     # «Casos Encerrados» aponta para a busca global (sem filtros de my_cases).
     assert search_href == reverse("intake:closed_cases_search")
 
@@ -836,7 +836,7 @@ def test_oli004_header_tabs_preserve_filters_and_other_pages_stay_clean(
     assert home_active.endswith("?tab=active")
     assert "q=" not in home_active
     assert "status=" not in home_active
-    assert "procedure_type=" not in home_active
+    assert "group=" not in home_active
 
 
 @pytest.mark.django_db

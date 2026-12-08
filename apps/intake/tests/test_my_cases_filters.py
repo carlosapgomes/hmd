@@ -27,8 +27,8 @@ from django.test import Client, override_settings
 from django.urls import reverse
 
 from apps.accounts.models import User
-from apps.cases.models import Case, CaseStatus
-from apps.cases.procedure_catalog import PROCEDURE_PROFILES
+from apps.cases.models import Case, CaseProcedure, CaseStatus, DetectionStatus
+from apps.cases.procedure_catalog import PROCEDURE_GROUPS, UNCATALOGED_PROCEDURE_TYPE
 from apps.intake.services import create_case_with_documents
 
 NIR_ROLE = "nir"
@@ -46,19 +46,28 @@ def _create_case(
     user: User,
     pdf_factory: Callable[..., SimpleUploadedFile],
     *,
-    procedure_type: str = "art_perif",
+    declared_group: str = "arteriografia",
+    procedure_type: str = "",
     record_number: str = "",
     patient_name: str = "",
     patient_age: int | None = None,
     status: CaseStatus | None = None,
 ) -> Case:
-    """Cria um caso NEW com 1 PDF e 1 tipo declarado, ajustando exibição."""
-    case = create_case_with_documents(
-        user=user,
-        role=NIR_ROLE,
-        file=pdf_factory(),
-        procedure_type=procedure_type,
-    )
+    """Cria um caso NEW com 1 PDF e grupo declarado (ou tipo legado se especificado)."""
+    if procedure_type:
+        case = create_case_with_documents(
+            user=user,
+            role=NIR_ROLE,
+            file=pdf_factory(),
+            procedure_type=procedure_type,
+        )
+    else:
+        case = create_case_with_documents(
+            user=user,
+            role=NIR_ROLE,
+            file=pdf_factory(),
+            declared_group=declared_group,
+        )
     updates: dict[str, object] = {
         "agency_record_number": record_number,
         "patient_name": patient_name,
@@ -159,11 +168,7 @@ def test_filter_form_with_catalog_options(
     nir_user: User,
     pdf_factory: Callable[..., SimpleUploadedFile],
 ) -> None:
-    """R1/R2: formulário com ``q``/``status``/``procedure_type`` (14 tipos).
-
-    Os valores do filtro de tipo são os do catálogo (mesmos do
-    ``IntakeUploadForm.procedure_type``) — nenhum valor inventado.
-    """
+    """R1/R3: formulário com ``q``/``status``/``group`` (7 grupos SUREM)."""
     _create_case(nir_user, pdf_factory)
 
     client.force_login(nir_user)
@@ -171,14 +176,15 @@ def test_filter_form_with_catalog_options(
 
     assert 'name="q"' in body
     assert 'name="status"' in body
-    assert 'name="procedure_type"' in body
+    assert 'name="group"' in body
+    assert 'name="procedure_type"' not in body
     assert 'id="my-cases-content"' in body
     assert 'hx-trigger="every 20s"' in body
     partial_url = reverse("intake:my_cases_partial")
     assert f'hx-get="{partial_url}' in body
-    for profile in PROCEDURE_PROFILES:
-        assert f'value="{profile.procedure_type}"' in body
-    assert body.count('value="art_perif"') >= 1
+    for group in PROCEDURE_GROUPS:
+        assert f'value="{group.slug}"' in body
+        assert group.label in body
 
 
 # ── R2: filtros server-side ─────────────────────────────────────────────
@@ -238,24 +244,61 @@ def test_status_filter(
 
 
 @pytest.mark.django_db
-def test_procedure_type_filter(
+def test_group_filter_matches_new_and_historical_cases(
     client: Client,
     nir_user: User,
     pdf_factory: Callable[..., SimpleUploadedFile],
 ) -> None:
-    """R2: ``procedure_type`` filtra pelo tipo declarado (catálogo HMD)."""
+    """R3: ``group`` filtra pelos 7 grupos SUREM, cobrindo novos casos
+    (``declared_group``) e históricos (``declared_group=""`` via mapeamento)."""
     matching = _create_case(
-        nir_user, pdf_factory, procedure_type="cat_cardiaco", record_number="5040778"
+        nir_user, pdf_factory, declared_group="cardiologia", record_number="5040778"
     )
-    other = _create_case(nir_user, pdf_factory, procedure_type="art_perif", record_number="5040999")
+    historical_matching = _create_case(
+        nir_user,
+        pdf_factory,
+        procedure_type="cat_cardiaco",
+        record_number="5040779",
+    )
+    other = _create_case(
+        nir_user, pdf_factory, declared_group="arteriografia", record_number="5040999"
+    )
 
     client.force_login(nir_user)
-    body = client.get(
-        reverse("intake:my_cases"), {"procedure_type": "cat_cardiaco"}
-    ).content.decode()
+    body = client.get(reverse("intake:my_cases"), {"group": "cardiologia"}).content.decode()
 
     assert str(matching.case_id) in body
+    assert str(historical_matching.case_id) in body
     assert str(other.case_id) not in body
+
+
+@pytest.mark.django_db
+def test_card_displays_declared_group_and_custom_label_for_uncataloged(
+    client: Client,
+    nir_user: User,
+    pdf_factory: Callable[..., SimpleUploadedFile],
+) -> None:
+    """R3: card exibe grupo declarado + procedimentos identificados (inclusive ``custom_label``)."""
+    case = _create_case(
+        nir_user,
+        pdf_factory,
+        declared_group="radiointervencao",
+        record_number="5040888",
+    )
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type=UNCATALOGED_PROCEDURE_TYPE,
+        custom_label="Biópsia hepática guiada por TC",
+        declared_by_nir=True,
+        detection_status=DetectionStatus.DETECTED,
+    )
+
+    client.force_login(nir_user)
+    body = client.get(reverse("intake:my_cases")).content.decode()
+    card = _card_slice(body, case.case_id)
+
+    assert "Grupo: <strong>Radiointervenção</strong>" in card
+    assert "Biópsia hepática guiada por TC" in card
 
 
 @pytest.mark.django_db
@@ -264,24 +307,24 @@ def test_filters_compose_with_and(
     nir_user: User,
     pdf_factory: Callable[..., SimpleUploadedFile],
 ) -> None:
-    """R2: ``q`` + ``status`` + ``procedure_type`` compõem por AND."""
+    """R3: ``q`` + ``status`` + ``group`` compõem por AND."""
     everything = _create_case(
         nir_user,
         pdf_factory,
-        procedure_type="cat_cardiaco",
+        declared_group="neurointervencao",
         record_number="5040778",
         status=CaseStatus.FAILED,
     )
     wrong_status = _create_case(
         nir_user,
         pdf_factory,
-        procedure_type="cat_cardiaco",
+        declared_group="neurointervencao",
         record_number="5040779",
     )
-    wrong_type = _create_case(
+    wrong_group = _create_case(
         nir_user,
         pdf_factory,
-        procedure_type="art_perif",
+        declared_group="arteriografia",
         record_number="5040780",
         status=CaseStatus.FAILED,
     )
@@ -292,13 +335,13 @@ def test_filters_compose_with_and(
         {
             "q": "504077",
             "status": CaseStatus.FAILED,
-            "procedure_type": "cat_cardiaco",
+            "group": "neurointervencao",
         },
     ).content.decode()
 
     assert str(everything.case_id) in body
     assert str(wrong_status.case_id) not in body
-    assert str(wrong_type.case_id) not in body
+    assert str(wrong_group.case_id) not in body
 
 
 @pytest.mark.django_db
@@ -308,19 +351,19 @@ def test_cross_creator_with_filters_is_empty(
     user_factory: Callable[[str, str], User],
     pdf_factory: Callable[..., SimpleUploadedFile],
 ) -> None:
-    """R2 (equipe): caso de OUTRO criador casando todos os filtros aparece."""
+    """R3 (equipe): caso de OUTRO criador casando todos os filtros aparece."""
     other_nir = user_factory("nir-alheio-filtro", NIR_ROLE)
     foreign = _create_case(
         other_nir,
         pdf_factory,
-        procedure_type="cat_cardiaco",
+        declared_group="cardiologia",
         record_number="5040778",
         status=CaseStatus.FAILED,
     )
     own = _create_case(
         nir_user,
         pdf_factory,
-        procedure_type="cat_cardiaco",
+        declared_group="cardiologia",
         record_number="5040778",
         status=CaseStatus.FAILED,
     )
@@ -331,7 +374,7 @@ def test_cross_creator_with_filters_is_empty(
         {
             "q": "5040778",
             "status": CaseStatus.FAILED,
-            "procedure_type": "cat_cardiaco",
+            "group": "cardiologia",
         },
     ).content.decode()
 
@@ -380,19 +423,19 @@ def test_filters_preserved_in_partial_url(
             "tab": "closed",
             "q": "5040778",
             "status": CaseStatus.NEW,
-            "procedure_type": "art_perif",
+            "group": "arteriografia",
         },
     ).content.decode()
 
     # Django escapa ``&`` como ``&amp;`` nos atributos — a URL é a mesma.
     assert (
         f'hx-get="{reverse("intake:my_cases_partial")}?tab=active&amp;q=5040778'
-        f'&amp;status=NEW&amp;procedure_type=art_perif"' in body
+        f'&amp;status=NEW&amp;group=arteriografia"' in body
     )
     # O formulário preserva os valores digitados/escolhidos.
     assert 'value="5040778"' in body
     assert re.search(r'value="NEW" selected', body) is not None
-    assert re.search(r'value="art_perif" selected', body) is not None
+    assert re.search(r'value="arteriografia" selected', body) is not None
 
 
 # ── R3: partial + auto-refresh ──────────────────────────────────────────
@@ -440,7 +483,7 @@ def test_partial_respects_filters_and_tab(
     matching = _create_case(
         nir_user,
         pdf_factory,
-        procedure_type="cat_cardiaco",
+        declared_group="cardiologia",
         record_number="5040778",
         status=CaseStatus.FAILED,
     )
@@ -450,7 +493,7 @@ def test_partial_respects_filters_and_tab(
     closed = _create_case(
         nir_user,
         pdf_factory,
-        procedure_type="cat_cardiaco",
+        declared_group="cardiologia",
         record_number="5040778",
         status=CaseStatus.CLEANED,
     )
@@ -461,7 +504,7 @@ def test_partial_respects_filters_and_tab(
         {
             "q": "5040778",
             "status": CaseStatus.FAILED,
-            "procedure_type": "cat_cardiaco",
+            "group": "cardiologia",
         },
     ).content.decode()
 

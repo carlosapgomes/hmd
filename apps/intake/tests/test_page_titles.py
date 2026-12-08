@@ -126,7 +126,7 @@ def test_batch_result_alert_links_team_list_label(
         reverse("intake:home"),
         {
             "documents": [pdf_factory(name="lote-a.pdf"), pdf_factory(name="lote-b.pdf")],
-            "procedure_type": "art_perif",
+            "declared_group": "arteriografia",
         },
     )
 

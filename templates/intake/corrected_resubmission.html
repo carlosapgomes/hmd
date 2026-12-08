@@ -48,8 +48,8 @@
         <p class="text-muted mb-4">
           O caso <strong class="font-monospace small">{{ case.disambiguated_reference }}</strong> está
           encerrado. O reenvio corrigido cria um <strong>novo caso</strong> vinculado a
-          este — o original permanece encerrado e íntegro, e os procedimentos do novo
-          caso são uma escolha explícita sua (nunca herdados do envio anterior).
+          este — o original permanece encerrado e íntegro, e o grupo de procedimento (SUREM) do novo
+          caso é uma escolha explícita sua (nunca herdado do envio anterior).
         </p>
 
         <form method="post" action="{% url 'intake:case_resubmit' case.case_id %}"
@@ -124,25 +124,25 @@
             </div>
           </div>
 
-          <!-- Tipo de procedimento: select canônico + combobox pesquisável
-               (slice 002, mesmo widget da home) — sem JS o select submete
-               sozinho; com JS o input espelha nele só a opção confirmada. -->
+          <!-- Grupo de procedimento (SUREM): select canônico + combobox
+               pesquisável — sem JS o select submete sozinho; com JS o input
+               espelha nele só a opção confirmada. -->
           <div class="mb-4">
-            <label for="{{ form.procedure_type.id_for_label }}" id="id_procedure_type_label" class="form-label">
-              {{ form.procedure_type.label }}
+            <label for="{{ form.declared_group.id_for_label }}" id="id_declared_group_label" class="form-label">
+              {{ form.declared_group.label }}
             </label>
             <div class="procedure-combobox">
-              {{ form.procedure_type }}
+              {{ form.declared_group }}
             </div>
             <p class="form-text procedure-combobox__hint" id="procedure-type-search-hint">
               Busca ignora acentos e busca por nome ou código. Navegue com ↑ ↓ e confirme com Enter.
             </p>
-            {% if form.procedure_type.errors %}
-            <p class="procedure-combobox__error" id="id_procedure_type_error" role="alert">
-              {% for error in form.procedure_type.errors %}{{ error }} {% endfor %}
+            {% if form.declared_group.errors %}
+            <p class="procedure-combobox__error" id="id_declared_group_error" role="alert">
+              {% for error in form.declared_group.errors %}{{ error }} {% endfor %}
             </p>
             {% endif %}
-            <div class="form-text" id="id_procedure_type_helptext">{{ form.procedure_type.help_text }}</div>
+            <div class="form-text" id="id_declared_group_helptext">{{ form.declared_group.help_text }}</div>
           </div>
 
           <div class="mb-4">

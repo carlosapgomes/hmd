@@ -12,11 +12,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Literal
 
 from apps.cases.procedure_catalog import (
     PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_LABEL,
     UNCATALOGED_PROCEDURE_TYPE,
     get_procedure_group,
+    get_procedure_profile,
 )
 
 _CATALOG_ORDER: dict[str, int] = {
@@ -173,4 +176,128 @@ def reconcile_group_with_detected(
         detected=detected_ordered,
         in_group=in_group,
         out_of_group=out_of_group,
+    )
+
+
+_CUSTOM_LABEL_MAX_LEN = 120
+_CUSTOM_LABEL_TRUNCATE_LEN = 117
+
+
+def _truncate_custom_label(label: str) -> str:
+    """Trunca ``custom_label`` acima de 120 caracteres em 117 + '…' (D2)."""
+    if len(label) > _CUSTOM_LABEL_MAX_LEN:
+        return label[:_CUSTOM_LABEL_TRUNCATE_LEN] + "…"
+    return label
+
+
+@dataclass(frozen=True)
+class GroupResolution:
+    """Resultado da resolução por grupo SUREM (D1/D2, slice 001)."""
+
+    action: Literal["recommend", "retain", "sem_recomendacao"]
+    group: str
+    effective: tuple[str, ...]
+    in_group: tuple[str, ...]
+    out_of_group: tuple[str, ...]
+    uncataloged: bool
+    ignored: tuple[str, ...]
+    label_names: tuple[str, ...]
+    custom_label: str
+
+
+def _resolve_action_and_effective(
+    *,
+    is_catch_all: bool,
+    confirmed: bool,
+    in_group: tuple[str, ...],
+    out_of_group: tuple[str, ...],
+    uncataloged: bool,
+) -> tuple[Literal["recommend", "retain", "sem_recomendacao"], tuple[str, ...]]:
+    """Aplica a tabela de decisão D1 para entrada e pós-confirmação."""
+    if not confirmed:
+        if not is_catch_all:
+            if not out_of_group and not uncataloged and in_group:
+                return "recommend", in_group
+            return "retain", ()
+        if in_group:
+            eff = in_group + ((UNCATALOGED_PROCEDURE_TYPE,) if uncataloged else ())
+            return "recommend", eff
+        if out_of_group:
+            return "retain", ()
+        return "sem_recomendacao", (UNCATALOGED_PROCEDURE_TYPE,)
+
+    if in_group:
+        eff = in_group + ((UNCATALOGED_PROCEDURE_TYPE,) if is_catch_all and uncataloged else ())
+        return "recommend", eff
+    return "sem_recomendacao", (UNCATALOGED_PROCEDURE_TYPE,)
+
+
+def resolve_group_detection(
+    declared_group: str,
+    detected: Iterable[str],
+    *,
+    confirmed: bool,
+    uncataloged_name: str = "",
+) -> GroupResolution:
+    """Resolve o desfecho do grupo SUREM a partir das detecções do LLM1 (D1/D2)."""
+    try:
+        group = get_procedure_group(declared_group)
+    except KeyError as exc:
+        raise ValueError(str(exc)) from None
+
+    detected_ordered = _ordered_detectable(detected)
+    uncataloged = UNCATALOGED_PROCEDURE_TYPE in detected_ordered
+    allowed_cataloged = frozenset(group.procedure_types) - {UNCATALOGED_PROCEDURE_TYPE}
+    in_group = tuple(p for p in detected_ordered if p in allowed_cataloged)
+    out_of_group = tuple(
+        p
+        for p in detected_ordered
+        if p != UNCATALOGED_PROCEDURE_TYPE and p not in allowed_cataloged
+    )
+
+    action, effective = _resolve_action_and_effective(
+        is_catch_all=group.is_catch_all,
+        confirmed=confirmed,
+        in_group=in_group,
+        out_of_group=out_of_group,
+        uncataloged=uncataloged,
+    )
+
+    if action == "retain":
+        ignored: tuple[str, ...] = ()
+    elif action == "recommend":
+        effective_set = set(effective)
+        ignored = tuple(p for p in detected_ordered if p not in effective_set)
+    else:
+        ignored = out_of_group
+
+    cleaned_uncataloged = uncataloged_name.strip()
+    if action == "sem_recomendacao":
+        if detected_ordered:
+            label_names = tuple(
+                (cleaned_uncataloged or UNCATALOGED_PROCEDURE_LABEL)
+                if proc == UNCATALOGED_PROCEDURE_TYPE
+                else get_procedure_profile(proc).label
+                for proc in detected_ordered
+            )
+        else:
+            label_names = (group.label,)
+        custom_label = _truncate_custom_label(" + ".join(label_names))
+    elif action == "recommend" and group.is_catch_all and uncataloged:
+        label_names = (cleaned_uncataloged,) if cleaned_uncataloged else ()
+        custom_label = _truncate_custom_label(cleaned_uncataloged)
+    else:
+        label_names = ()
+        custom_label = ""
+
+    return GroupResolution(
+        action=action,
+        group=declared_group,
+        effective=effective,
+        in_group=in_group,
+        out_of_group=out_of_group,
+        uncataloged=uncataloged,
+        ignored=ignored,
+        label_names=label_names,
+        custom_label=custom_label,
     )

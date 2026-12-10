@@ -201,6 +201,10 @@ class CaseEventType(models.TextChoices):
         "CASE_PROCEDURE_REPROCESS_ENQUEUE_FAILED",
         "Falha ao enfileirar reprocessamento",
     )
+    CASE_PROCEDURE_SEM_RECOMENDACAO = (
+        "procedure_sem_recomendacao",
+        "Sem recomendação aberta no grupo",
+    )
 
     # Substituição médica por reapresentação (change
     # reapresentacao-casos-filas, slice 002, D2/D6): vínculo aplicado e

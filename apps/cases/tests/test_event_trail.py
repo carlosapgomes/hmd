@@ -305,3 +305,13 @@ def test_user_and_system_events_have_distinct_badges() -> None:
     assert event_badge_css(CaseEventType.CASE_PROCEDURES_DECLARED) != event_badge_css(
         CaseEventType.CASE_STATUS_ANONYMIZING
     )
+
+
+def test_sem_recomendacao_event_type_label_and_badge() -> None:
+    """Slice 001 (sem-recomendacao-por-grupo, R3): novo tipo registrado com rótulo e badge."""
+    assert CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO.value == "procedure_sem_recomendacao"
+    assert (
+        event_label(CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO)
+        == "Sem recomendação aberta no grupo"
+    )
+    assert CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO in EVENT_BADGE_CSS

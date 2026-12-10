@@ -608,3 +608,141 @@ def test_completeness_rejects_wrong_aggregate(owner_user: User) -> None:
     }
     case.save(update_fields=["suggested_action"])
     assert is_processing_complete(case) is False
+
+
+# ── Slice 001 (guarda-completude-sem-recomendacao): sem_recomendacao ───────
+
+
+def _complete_sem_recomendacao_artifacts(case: Case) -> None:
+    case.declared_group = "radiointervencao"
+    case.structured_data = {
+        "pedido": {
+            "procedimentos_solicitados": ["nao_catalogado"],
+            "procedimento_nao_catalogado_nome": "Biópsia hepática guiada",
+        }
+    }
+    case.summary_text = "Sumario clinico em portugues para procedimento nao catalogado."
+    case.policy_result = {
+        "nao_catalogado": {"recommendation": "sem_recomendacao", "refusal_reasons": []}
+    }
+    case.suggested_action = {
+        "procedures": {"nao_catalogado": {"suggestion": "sem_recomendacao", "motivos": []}},
+        "aggregate": {"suggestion": "sem_recomendacao", "motivos": []},
+    }
+    case.manual_review_required = False
+    case.manual_review_reason = ""
+    case.save()
+
+
+@pytest.mark.django_db
+def test_completeness_accepts_sem_recomendacao_for_uncataloged(owner_user: User) -> None:
+    case = _make_case(owner_user, declared=("nao_catalogado",), with_marker=True)
+    _complete_sem_recomendacao_artifacts(case)
+    assert is_processing_complete(case) is True
+
+
+@pytest.mark.django_db
+def test_completeness_mixed_with_sem_recomendacao_aggregate_rules(owner_user: User) -> None:
+    # aceitar + sem_recomendacao -> agregado sem_recomendacao
+    case_sem = _make_case(owner_user, declared=("art_perif", "nao_catalogado"), with_marker=True)
+    case_sem.structured_data = {
+        "pedido": {
+            "procedimentos_solicitados": ["art_perif", "nao_catalogado"],
+            "procedimento_nao_catalogado_nome": "Biópsia hepática guiada",
+        }
+    }
+    case_sem.summary_text = "Sumario clinico misto."
+    case_sem.policy_result = {
+        "art_perif": {"recommendation": "recomenda_aceitar", "refusal_reasons": []},
+        "nao_catalogado": {"recommendation": "sem_recomendacao", "refusal_reasons": []},
+    }
+    case_sem.suggested_action = {
+        "procedures": {
+            "art_perif": {"suggestion": "aceitar", "motivos": []},
+            "nao_catalogado": {"suggestion": "sem_recomendacao", "motivos": []},
+        },
+        "aggregate": {"suggestion": "sem_recomendacao", "motivos": []},
+    }
+    case_sem.manual_review_required = False
+    case_sem.manual_review_reason = ""
+    case_sem.save()
+    assert is_processing_complete(case_sem) is True
+
+    # recusar + sem_recomendacao -> agregado recusar
+    case_rec = _make_case(owner_user, declared=("art_perif", "nao_catalogado"), with_marker=True)
+    case_rec.structured_data = dict(case_sem.structured_data)
+    case_rec.summary_text = "Sumario clinico misto com recusa."
+    case_rec.policy_result = {
+        "art_perif": {"recommendation": "recomenda_recusar", "refusal_reasons": ["criterio"]},
+        "nao_catalogado": {"recommendation": "sem_recomendacao", "refusal_reasons": []},
+    }
+    case_rec.suggested_action = {
+        "procedures": {
+            "art_perif": {"suggestion": "recusar", "motivos": ["criterio"]},
+            "nao_catalogado": {"suggestion": "sem_recomendacao", "motivos": []},
+        },
+        "aggregate": {"suggestion": "recusar", "motivos": ["criterio"]},
+    }
+    case_rec.manual_review_required = False
+    case_rec.manual_review_reason = ""
+    case_rec.save()
+    assert is_processing_complete(case_rec) is True
+
+
+@pytest.mark.django_db
+def test_completeness_rejects_mismatched_policy_and_suggestion_sem_recomendacao(
+    owner_user: User,
+) -> None:
+    # policy recomenda_aceitar + sugestao sem_recomendacao -> False
+    case_a = _make_case(owner_user, declared=("art_perif",), with_marker=True)
+    _complete_artifacts(case_a)
+    case_a.suggested_action = {
+        "procedures": {"art_perif": {"suggestion": "sem_recomendacao", "motivos": []}},
+        "aggregate": {"suggestion": "sem_recomendacao", "motivos": []},
+    }
+    case_a.save(update_fields=["suggested_action"])
+    assert is_processing_complete(case_a) is False
+
+    # policy sem_recomendacao + sugestao aceitar -> False
+    case_b = _make_case(owner_user, declared=("nao_catalogado",), with_marker=True)
+    _complete_sem_recomendacao_artifacts(case_b)
+    case_b.suggested_action = {
+        "procedures": {"nao_catalogado": {"suggestion": "aceitar", "motivos": []}},
+        "aggregate": {"suggestion": "aceitar", "motivos": []},
+    }
+    case_b.save(update_fields=["suggested_action"])
+    assert is_processing_complete(case_b) is False
+
+
+@pytest.mark.django_db
+def test_completeness_rejects_wrong_aggregate_with_sem_recomendacao(owner_user: User) -> None:
+    # procedimento sem_recomendacao + agregado aceitar -> False
+    case_a = _make_case(owner_user, declared=("nao_catalogado",), with_marker=True)
+    _complete_sem_recomendacao_artifacts(case_a)
+    case_a.suggested_action = {
+        "procedures": {"nao_catalogado": {"suggestion": "sem_recomendacao", "motivos": []}},
+        "aggregate": {"suggestion": "aceitar", "motivos": []},
+    }
+    case_a.save(update_fields=["suggested_action"])
+    assert is_processing_complete(case_a) is False
+
+    # procedimento aceitar + agregado sem_recomendacao -> False
+    case_b = _make_case(owner_user, declared=("art_perif",), with_marker=True)
+    _complete_artifacts(case_b)
+    case_b.suggested_action = {
+        "procedures": {"art_perif": {"suggestion": "aceitar", "motivos": []}},
+        "aggregate": {"suggestion": "sem_recomendacao", "motivos": []},
+    }
+    case_b.save(update_fields=["suggested_action"])
+    assert is_processing_complete(case_b) is False
+
+
+@pytest.mark.django_db
+def test_complete_llm_summarization_allows_complete_sem_recomendacao_case(
+    owner_user: User,
+) -> None:
+    case = _make_case(owner_user, declared=("nao_catalogado",), with_marker=True)
+    _complete_sem_recomendacao_artifacts(case)
+    case.complete_llm_extraction(user=None, role=SYSTEM_ROLE)
+    case.complete_llm_summarization(user=None, role=SYSTEM_ROLE)
+    assert case.status == CaseStatus.AWAITING_DOCTOR

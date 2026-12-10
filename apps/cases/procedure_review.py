@@ -77,8 +77,8 @@ _CATALOG_ORDER: dict[str, int] = {
 _CATALOG_TYPES = frozenset(_CATALOG_ORDER)
 _GROUP_SLUGS = frozenset(group.slug for group in PROCEDURE_GROUPS)
 _CATCH_ALL_GROUP = "radiointervencao"
-_POLICY_RECOMMENDATIONS = frozenset({"recomenda_aceitar", "recomenda_recusar"})
-_LLM_SUGGESTIONS = frozenset({"aceitar", "recusar"})
+_POLICY_RECOMMENDATIONS = frozenset({"recomenda_aceitar", "recomenda_recusar", "sem_recomendacao"})
+_LLM_SUGGESTIONS = frozenset({"aceitar", "recusar", "sem_recomendacao"})
 
 # Classes de detecção que contam como "detectado" na revisão original (D3:
 # somente ``match`` e ``missing_declaration``; ``not_detected`` não).
@@ -820,10 +820,14 @@ def is_processing_complete(case: Case) -> bool:
         return False
     if set(procedures) != set(effective):
         return False
-    for entry in procedures.values():
+    for proc_type, entry in procedures.items():
         if not isinstance(entry, dict):
             return False
-        if entry.get("suggestion") not in _LLM_SUGGESTIONS:
+        suggestion = entry.get("suggestion")
+        if suggestion not in _LLM_SUGGESTIONS:
+            return False
+        policy_rec = policy_result[proc_type].get("recommendation")
+        if (suggestion == "sem_recomendacao") != (policy_rec == "sem_recomendacao"):
             return False
     aggregate = suggested.get("aggregate")
     if not isinstance(aggregate, dict):
@@ -835,6 +839,15 @@ def is_processing_complete(case: Case) -> bool:
         isinstance(entry, dict) and entry.get("suggestion") == "recusar"
         for entry in procedures.values()
     )
-    expected = "recusar" if any_refused else "aceitar"
+    any_sem_recomendacao = any(
+        isinstance(entry, dict) and entry.get("suggestion") == "sem_recomendacao"
+        for entry in procedures.values()
+    )
+    if any_refused:
+        expected = "recusar"
+    elif any_sem_recomendacao:
+        expected = "sem_recomendacao"
+    else:
+        expected = "aceitar"
     aggregate_matches: bool = aggregate_suggestion == expected
     return aggregate_matches

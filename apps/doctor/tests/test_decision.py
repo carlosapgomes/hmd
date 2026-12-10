@@ -1602,3 +1602,82 @@ def test_decide_title_and_breadcrumb_use_human_reference(
     assert f"Caso {case.case_id}" not in body
     assert str(case.case_id) not in _visible_text(body)
     assert str(case.case_id) in body  # chave técnica das URLs (D5)
+
+
+# ── Slice 001 (guarda-completude-sem-recomendacao): decidibilidade ─────────
+
+
+@pytest.mark.django_db
+def test_decide_get_and_post_work_for_marked_sem_recomendacao_case(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+) -> None:
+    """Caso marcado completo em sem_recomendacao exibe formulário e registra decisão."""
+    case = _create_case_with_declared(nir_user, ("nao_catalogado",))
+    case.declared_group = "radiointervencao"
+    case.structured_data = {
+        "pedido": {
+            "procedimentos_solicitados": ["nao_catalogado"],
+            "procedimento_nao_catalogado_nome": "Biópsia hepática guiada",
+        }
+    }
+    case.summary_text = "Sumario clinico em portugues para procedimento nao catalogado."
+    case.policy_result = {
+        "nao_catalogado": {
+            "procedure_type": "nao_catalogado",
+            "section_id": "",
+            "recommendation": "sem_recomendacao",
+            "refusal_reasons": [],
+            "criteria": [],
+        }
+    }
+    case.suggested_action = {
+        "procedures": {"nao_catalogado": {"suggestion": "sem_recomendacao", "motivos": []}},
+        "aggregate": {"suggestion": "sem_recomendacao", "motivos": []},
+    }
+    case.manual_review_required = False
+    case.manual_review_reason = ""
+    case.save()
+
+    CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_ENABLED,
+        actor_type=ActorType.SYSTEM,
+        actor=None,
+        actor_role=SYSTEM_ROLE,
+        payload={"version": 1},
+    )
+
+    case.start_pdf_extraction(user=None, role=SYSTEM_ROLE)
+    case.complete_pdf_extraction(user=None, role=SYSTEM_ROLE)
+    case.complete_anonymization(user=None, role=SYSTEM_ROLE)
+    case.complete_llm_extraction(user=None, role=SYSTEM_ROLE)
+    # Transiciona diretamente para AWAITING_DOCTOR sem depender de complete_llm_summarization
+    # antes da correção, para testar o guard da view de forma independente;
+    # após a correção, o caso é completamente válido.
+    Case.objects.filter(pk=case.pk).update(status=CaseStatus.AWAITING_DOCTOR)
+    case.refresh_from_db()
+
+    doctor = user_factory("medico-sem-rec", (DOCTOR_ROLE,))
+    _login(client, doctor, DOCTOR_ROLE)
+
+    get_url = reverse("doctor:case_decide", args=[case.case_id])
+    get_resp = client.get(get_url)
+    assert get_resp.status_code == 200
+    body = get_resp.content.decode()
+    assert "Sem recomendação" in body
+    assert 'name="procedure_nao_catalogado__disposition"' in body
+    assert "processamento inconsistente" not in body.lower()
+
+    token = _extract_lock_token(body)
+    post_resp = client.post(
+        get_url,
+        data=_with_token(_form_payload({"nao_catalogado": ("approved", "")}), token),
+    )
+    assert post_resp.status_code == 302
+    case.refresh_from_db()
+    assert case.status == CaseStatus.SCHEDULER_REQUESTED
+    disposition, _reason, decided_at = _row_state(case, "nao_catalogado")
+    assert disposition == DoctorDisposition.APPROVED
+    assert decided_at is not None

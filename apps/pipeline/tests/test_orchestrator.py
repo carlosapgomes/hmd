@@ -556,3 +556,65 @@ def test_inline_full_chain_divergence_retains(monkeypatch: pytest.MonkeyPatch) -
     assert len(fake.calls) == 1
     assert CaseEventType.CASE_STATUS_FAILED.value not in _event_types(case)
     assert CaseEventType.CASE_LLM2_COMPLETED.value not in _event_types(case)
+
+
+@pytest.mark.django_db
+def test_orchestrator_marked_case_nao_catalogado_reaches_awaiting_doctor(
+    owner_user: User,
+) -> None:
+    """Slice 001 (guarda-completude-sem-recomendacao): caso marcado com nao_catalogado
+    chega a AWAITING_DOCTOR sem falha procedure_review_incomplete."""
+    from django.core.files.base import ContentFile
+
+    from apps.cases.models import ActorType, CaseDocument, CaseEvent
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("nao_catalogado",))
+    case.declared_group = "radiointervencao"
+    case.extracted_text = "Texto extraido do relatorio sintetico."
+    case.save(update_fields=["declared_group", "extracted_text"])
+
+    with override_settings(STORAGES=_MEMORY_STORAGES):
+        document = CaseDocument(
+            case=case,
+            position=1,
+            original_filename="relatorio.pdf",
+            content_type="application/pdf",
+            size_bytes=20,
+            uploaded_by=owner_user,
+        )
+        document.file.save("relatorio.pdf", ContentFile(b"%PDF-1.4 relatorio"), save=False)
+        document.save()
+
+        CaseEvent.objects.create(
+            case=case,
+            event_type=CaseEventType.CASE_PROCEDURE_REVIEW_ENABLED,
+            actor_type=ActorType.SYSTEM,
+            actor=None,
+            actor_role=SYSTEM_ROLE,
+            payload={"version": 1},
+        )
+
+        artifact = _artifact(["nao_catalogado"])
+        pedido = artifact["pedido"]
+        assert isinstance(pedido, dict)
+        pedido["procedimento_nao_catalogado_nome"] = "Biópsia hepática guiada"
+
+        fake = ScriptedLlmClient(
+            [
+                json.dumps(artifact),
+                json.dumps(_llm2_response(["nao_catalogado"], suggestion="sem_recomendacao")),
+            ]
+        )
+
+        _run(case, fake)
+    case.refresh_from_db()
+
+    assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert case.policy_result["nao_catalogado"]["recommendation"] == "sem_recomendacao"
+    assert case.suggested_action["procedures"]["nao_catalogado"]["suggestion"] == "sem_recomendacao"
+    assert case.suggested_action["aggregate"]["suggestion"] == "sem_recomendacao"
+    events = _event_types(case)
+    assert CaseEventType.CASE_POLICY_EVALUATED.value in events
+    assert CaseEventType.CASE_LLM2_COMPLETED.value in events
+    assert CaseEventType.CASE_STATUS_AWAITING_DOCTOR.value in events
+    assert CaseEventType.CASE_STATUS_FAILED.value not in events

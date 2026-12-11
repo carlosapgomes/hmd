@@ -34,15 +34,19 @@ from apps.cases.models import (
 )
 from apps.cases.procedure_catalog import (
     PROCEDURE_PROFILES,
+    UNCATALOGED_PROCEDURE_TYPE,
     UNCATALOGED_PROFILE,
+    VALID_DOCTOR_SUBTYPES,
     get_procedure_group,
     safe_procedure_label,
 )
 from apps.cases.procedures import get_declared_procedure_types
+from apps.cases.routing import specialties_for_declared_row
 from apps.cases.units import unit_label
 
 # Perfil do catálogo por tipo (label/subtipo dos cards).
 _PROFILE_BY_TYPE = {profile.procedure_type: profile for profile in PROCEDURE_PROFILES}
+_SUBTYPE_INDEX = {subtype: index for index, subtype in enumerate(VALID_DOCTOR_SUBTYPES)}
 # Rótulo legível da disposição médica atual da row (DoctorDisposition).
 _DISPOSITION_LABELS = dict(DoctorDisposition.choices)
 
@@ -55,8 +59,13 @@ def _procedure_label(procedure_type: str, custom_label: str = "") -> str:
     return safe_procedure_label(procedure_type, custom_label)
 
 
-def _procedure_subtype(procedure_type: str) -> str:
-    """Subtipo do procedimento no catálogo (badge do card/detalhe)."""
+def _procedure_subtype(procedure_type: str, *, declared_group: str = "") -> str:
+    """Subtipo do procedimento no catálogo (ou especialidades do grupo para nao_catalogado)."""
+    if declared_group and procedure_type == UNCATALOGED_PROCEDURE_TYPE:
+        specs = specialties_for_declared_row(declared_group, procedure_type)
+        return ", ".join(
+            sorted(specs, key=lambda s: (_SUBTYPE_INDEX.get(s, len(_SUBTYPE_INDEX)), s))
+        )
     profile = _PROFILE_BY_TYPE.get(procedure_type)
     if profile is not None:
         return profile.doctor_subtipo
@@ -115,7 +124,7 @@ def build_scheduler_case_detail_context(case: Case) -> dict[str, object]:
                 "label": _procedure_label(
                     procedure_type, row.custom_label if row is not None else ""
                 ),
-                "subtype": _procedure_subtype(procedure_type),
+                "subtype": _procedure_subtype(procedure_type, declared_group=case.declared_group),
                 "disposition": disposition,
                 "disposition_label": _DISPOSITION_LABELS.get(disposition, disposition),
                 "reason": row.doctor_reason.strip() if row is not None else "",

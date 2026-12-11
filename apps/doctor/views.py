@@ -95,6 +95,7 @@ from apps.cases.models import (
 )
 from apps.cases.navigation import resolve_safe_next_url
 from apps.cases.procedure_catalog import (
+    PROCEDURE_GROUPS,
     PROCEDURE_PROFILES,
     UNCATALOGED_PROCEDURE_TYPE,
     VALID_DOCTOR_SUBTYPES,
@@ -104,11 +105,11 @@ from apps.cases.procedure_review import has_procedure_review_marker, is_processi
 from apps.cases.procedures import get_declared_procedure_types, record_doctor_procedure_decisions
 from apps.cases.routing import (
     FALLBACK_SPECIALTY,
-    get_procedures_for_specialties,
+    get_specialties_for_group,
     get_specialties_for_procedure,
 )
 
-from .access import DoctorAccess, can_access_case
+from .access import DoctorAccess, can_access_case, cases_for_specialties_q
 from .forms import DoctorDecisionForm
 from .presenters import build_case_detail_context
 
@@ -193,8 +194,13 @@ def _sort_specialties(specialties: set[str] | frozenset[str]) -> tuple[str, ...]
     return tuple(sorted(specialties, key=lambda s: (_SUBTYPE_INDEX.get(s, len(_SUBTYPE_INDEX)), s)))
 
 
-def _load_routing_maps() -> tuple[dict[str, tuple[str, ...]], dict[str, frozenset[str]]]:
-    """Carrega o roteamento M:N uma única vez por request (sem N+1 na fila)."""
+def _load_routing_maps() -> tuple[
+    dict[str, tuple[str, ...]],
+    dict[str, frozenset[str]],
+    dict[str, tuple[str, ...]],
+    dict[str, frozenset[str]],
+]:
+    """Carrega o roteamento M:N (por tipo e por grupo) uma única vez por request."""
     by_type_sets: dict[str, set[str]] = {}
     by_specialty_sets: dict[str, set[str]] = {subtype: set() for subtype in VALID_DOCTOR_SUBTYPES}
     for procedure_type, specialty_name in ProcedureSpecialtyRouting.objects.values_list(
@@ -202,6 +208,21 @@ def _load_routing_maps() -> tuple[dict[str, tuple[str, ...]], dict[str, frozense
     ):
         by_type_sets.setdefault(procedure_type, set()).add(specialty_name)
         by_specialty_sets.setdefault(specialty_name, set()).add(procedure_type)
+
+    # Derivação por grupo ANTES do fallback por tipo (coerente com get_specialties_for_group).
+    specialties_by_group: dict[str, tuple[str, ...]] = {}
+    groups_by_subtype_sets: dict[str, set[str]] = {
+        subtype: set() for subtype in VALID_DOCTOR_SUBTYPES
+    }
+    for group in PROCEDURE_GROUPS:
+        group_specs: set[str] = set()
+        for procedure_type in group.procedure_types:
+            group_specs.update(by_type_sets.get(procedure_type, ()))
+        if not group_specs:
+            group_specs.add(FALLBACK_SPECIALTY)
+        specialties_by_group[group.slug] = _sort_specialties(group_specs)
+        for specialty_name in group_specs:
+            groups_by_subtype_sets.setdefault(specialty_name, set()).add(group.slug)
 
     # Coerência com fallback defensivo: tipo conhecido sem vínculo cai em ``radio``.
     for procedure_type in _CATALOG_INDEX:
@@ -213,7 +234,10 @@ def _load_routing_maps() -> tuple[dict[str, tuple[str, ...]], dict[str, frozense
         procedure_type: _sort_specialties(specs) for procedure_type, specs in by_type_sets.items()
     }
     types_by_subtype = {subtype: frozenset(types) for subtype, types in by_specialty_sets.items()}
-    return specialties_by_type, types_by_subtype
+    groups_by_subtype = {
+        subtype: frozenset(groups) for subtype, groups in groups_by_subtype_sets.items()
+    }
+    return specialties_by_type, types_by_subtype, specialties_by_group, groups_by_subtype
 
 
 def _require_user(request: HttpRequest) -> User:
@@ -224,37 +248,50 @@ def _require_user(request: HttpRequest) -> User:
     return user
 
 
+def _subtype_filter_q(
+    subtype: str,
+    *,
+    types_by_subtype: Mapping[str, frozenset[str]] | None,
+    groups_by_subtype: Mapping[str, frozenset[str]] | None,
+) -> object:
+    return cases_for_specialties_q(
+        (subtype,),
+        allowed_types=types_by_subtype.get(subtype, frozenset())
+        if types_by_subtype is not None
+        else None,
+        allowed_groups=groups_by_subtype.get(subtype, frozenset())
+        if groups_by_subtype is not None
+        else None,
+    )
+
+
 def _accessible_cases(
     *,
     statuses: tuple[CaseStatus, ...],
     access: DoctorAccess,
     subtype: str,
     types_by_subtype: Mapping[str, frozenset[str]] | None = None,
+    groups_by_subtype: Mapping[str, frozenset[str]] | None = None,
 ) -> QuerySet[Case]:
-    """Casos da fila visíveis ao papel ativo (matriz D2) + filtro de subtipo.
+    """Casos da fila visíveis ao papel ativo (matriz D2/D4) + filtro de subtipo.
 
-    Base de acesso replica exatamente ``access.allowed_types``; ordenação por
+    Base de acesso replica exatamente ``access.access_q()``; ordenação por
     tempo de tela (``days_on_screen`` desc, nulls-last), desempate FIFO pelo
     MARCO EFETIVO de espera (``reappearance_wait_started_at`` herdado ou
     ``created_at`` — slice 002, R3) e ``created_at``/``case_id`` determinísticos.
     """
     cases = Case.objects.filter(status__in=statuses)
-    allowed_types = access.allowed_types
-    if allowed_types is not None:
-        cases = cases.filter(
-            procedures__declared_by_nir=True,
-            procedures__procedure_type__in=allowed_types,
-        ).distinct()
+    access_q = access.access_q()
+    if access_q is not None:
+        cases = cases.filter(access_q)
     if subtype:
-        subtype_types = (
-            types_by_subtype.get(subtype, frozenset())
-            if types_by_subtype is not None
-            else get_procedures_for_specialties((subtype,))
-        )
         cases = cases.filter(
-            procedures__declared_by_nir=True,
-            procedures__procedure_type__in=subtype_types,
-        ).distinct()
+            _subtype_filter_q(
+                subtype,
+                types_by_subtype=types_by_subtype,
+                groups_by_subtype=groups_by_subtype,
+            )
+        )
     return (
         cases.order_by(
             F("days_on_screen").desc(nulls_last=True),
@@ -272,6 +309,7 @@ def _decided_today_cases(
     access: DoctorAccess,
     subtype: str,
     types_by_subtype: Mapping[str, frozenset[str]] | None = None,
+    groups_by_subtype: Mapping[str, frozenset[str]] | None = None,
 ) -> QuerySet[Case]:
     """Casos da aba «Decididos Hoje» (visibilidade-por-equipe slice 005, R1).
 
@@ -281,7 +319,7 @@ def _decided_today_cases(
     migrations 0014: rows com decisor nulo continuam fora), INDEPENDENTEMENTE
     do status atual — inclui caso encerrado no mesmo dia; decisão de dia
     anterior não aparece na aba de ninguém. Ordenação pela data/hora da
-    decisão (mais recente primeiro). A matriz de subtipo do visualizador (D2)
+    decisão (mais recente primeiro). A matriz de subtipo do visualizador (D2/D4)
     e o filtro server-side valem como nos pendentes; o decisor vem de
     ``select_related`` para o card (R3, sem N+1). O médico NÃO tem superfície
     de histórico própria (perda aprovada por paridade, D7).
@@ -292,22 +330,17 @@ def _decided_today_cases(
         doctor_decided_at__gte=start,
         doctor_decided_at__lt=end,
     )
-    allowed_types = access.allowed_types
-    if allowed_types is not None:
-        cases = cases.filter(
-            procedures__declared_by_nir=True,
-            procedures__procedure_type__in=allowed_types,
-        ).distinct()
+    access_q = access.access_q()
+    if access_q is not None:
+        cases = cases.filter(access_q)
     if subtype:
-        subtype_types = (
-            types_by_subtype.get(subtype, frozenset())
-            if types_by_subtype is not None
-            else get_procedures_for_specialties((subtype,))
-        )
         cases = cases.filter(
-            procedures__declared_by_nir=True,
-            procedures__procedure_type__in=subtype_types,
-        ).distinct()
+            _subtype_filter_q(
+                subtype,
+                types_by_subtype=types_by_subtype,
+                groups_by_subtype=groups_by_subtype,
+            )
+        )
     return (
         cases.order_by("-doctor_decided_at", "created_at", "case_id")
         .select_related("locked_by", "doctor_decided_by")
@@ -359,6 +392,7 @@ def _pending_counts_by_subtype(
     subtype_options: tuple[str, ...],
     *,
     types_by_subtype: Mapping[str, frozenset[str]] | None = None,
+    groups_by_subtype: Mapping[str, frozenset[str]] | None = None,
 ) -> dict[str, int]:
     """Contagem de casos ``AWAITING_DOCTOR`` acessíveis por subtipo (R5/D5).
 
@@ -367,23 +401,18 @@ def _pending_counts_by_subtype(
     query por subtipo (≤4), independente da página.
     """
     awaiting = Case.objects.filter(status=CaseStatus.AWAITING_DOCTOR)
-    allowed_types = access.allowed_types
-    if allowed_types is not None:
-        awaiting = awaiting.filter(
-            procedures__declared_by_nir=True,
-            procedures__procedure_type__in=allowed_types,
-        ).distinct()
+    access_q = access.access_q()
+    if access_q is not None:
+        awaiting = awaiting.filter(access_q)
     counts: dict[str, int] = {}
     for subtype in subtype_options:
-        subtype_types = (
-            types_by_subtype.get(subtype, frozenset())
-            if types_by_subtype is not None
-            else get_procedures_for_specialties((subtype,))
-        )
         counts[subtype] = (
             awaiting.filter(
-                procedures__declared_by_nir=True,
-                procedures__procedure_type__in=subtype_types,
+                _subtype_filter_q(
+                    subtype,
+                    types_by_subtype=types_by_subtype,
+                    groups_by_subtype=groups_by_subtype,
+                )
             )
             .values("case_id")
             .distinct()
@@ -398,14 +427,16 @@ def _queue_item(
     user: User,
     include_decider: bool = False,
     specialties_by_type: Mapping[str, tuple[str, ...]] | None = None,
+    specialties_by_group: Mapping[str, tuple[str, ...]] | None = None,
 ) -> dict[str, object]:
     """Item de card da fila: campos de exibição + tipos declarados por especialidade.
 
     Os tipos saem das rows já pré-carregadas (``prefetch_related``),
     declaradas pelo NIR, na ordem canônica do catálogo; cada tipo leva o label
     seguro (``safe_procedure_label`` com ``custom_label``) e as especialidades
-    do roteamento M:N vigente. OLI-003 D8: cada tipo leva também a disposição e
-    o instante da decisão da própria row.
+    do roteamento M:N vigente (ou do grupo quando ``nao_catalogado`` em caso
+    com grupo). OLI-003 D8: cada tipo leva também a disposição e o instante da
+    decisão da própria row.
     """
     rows = [row for row in case.procedures.all() if row.declared_by_nir]
     rows.sort(
@@ -417,6 +448,10 @@ def _queue_item(
     decider = case.doctor_decided_by if include_decider else None
 
     def _row_specialties(procedure_type: str) -> tuple[str, ...]:
+        if case.declared_group and procedure_type == UNCATALOGED_PROCEDURE_TYPE:
+            if specialties_by_group is not None and case.declared_group in specialties_by_group:
+                return specialties_by_group[case.declared_group]
+            return _sort_specialties(get_specialties_for_group(case.declared_group))
         if specialties_by_type is not None:
             return specialties_by_type.get(procedure_type, (FALLBACK_SPECIALTY,))
         return _sort_specialties(get_specialties_for_procedure(procedure_type))
@@ -468,7 +503,9 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
     # Fatos do usuário por papel ativo computados 1× por request (P2):
     # reutilizados no filtro SQL, nas contagens e no re-check por card.
     access = DoctorAccess(user, active_role=active_role)
-    specialties_by_type, types_by_subtype = _load_routing_maps()
+    specialties_by_type, types_by_subtype, specialties_by_group, groups_by_subtype = (
+        _load_routing_maps()
+    )
 
     tab = request.GET.get("tab", "aguardando")
     if tab not in TAB_STATUSES:
@@ -479,7 +516,10 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
 
     if tab == "decididos":
         cases = _decided_today_cases(
-            access=access, subtype=subtype, types_by_subtype=types_by_subtype
+            access=access,
+            subtype=subtype,
+            types_by_subtype=types_by_subtype,
+            groups_by_subtype=groups_by_subtype,
         )
     else:
         cases = _accessible_cases(
@@ -487,6 +527,7 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
             access=access,
             subtype=subtype,
             types_by_subtype=types_by_subtype,
+            groups_by_subtype=groups_by_subtype,
         )
     if tab == "aguardando":
         # Expiração LAZY das reservas vencidas (D2/R8) antes de montar a fila:
@@ -503,12 +544,16 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
             user=user,
             include_decider=(tab == "decididos"),
             specialties_by_type=specialties_by_type,
+            specialties_by_group=specialties_by_group,
         )
         for case in page.object_list
-        if access.allows_declared_types(_declared_types_of_case(case))
+        if access.allows_case(_declared_types_of_case(case), case.declared_group)
     ]
     pending_counts = _pending_counts_by_subtype(
-        access, subtype_options, types_by_subtype=types_by_subtype
+        access,
+        subtype_options,
+        types_by_subtype=types_by_subtype,
+        groups_by_subtype=groups_by_subtype,
     )
     # OLI-001 D6: opções do filtro server-side já projetadas — em
     # ``aguardando`` cada opção carrega a contagem de pendentes; em

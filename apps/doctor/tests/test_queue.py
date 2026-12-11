@@ -1660,3 +1660,101 @@ def test_queue_detail_and_form_support_uncataloged_and_legacy_without_keyerror(
     assert legacy_ctx["declared"][0]["label"] == "Exame Legado"  # type: ignore[index]
     legacy_form = DoctorDecisionForm(case=legacy_case)
     assert legacy_form.procedure_fields()[0]["label"] == "Exame Legado"
+
+
+@pytest.mark.django_db
+def test_queue_routes_sem_recomendacao_by_declared_group_and_subtype_filter(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+    assign_specialties: Callable[[User, Sequence[str]], None],
+    login_user: Callable[[User, str], None],
+) -> None:
+    """Slice 003 R2: fila, contadores de subtipo, filtro ?subtype= e badge seguem o grupo."""
+    neuro_case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        patient_name="Paciente Neuro Sem Rec",
+        declared_group="neurointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=neuro_case,
+        procedure_type="nao_catalogado",
+        custom_label="Embolização MAV",
+        declared_by_nir=True,
+    )
+
+    radio_case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        patient_name="Paciente Radio Sem Rec",
+        declared_group="radiointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=radio_case,
+        procedure_type="nao_catalogado",
+        custom_label="Ablação hepática",
+        declared_by_nir=True,
+    )
+
+    legacy_case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        patient_name="Paciente Legado Sem Grupo",
+        declared_group="",
+    )
+    CaseProcedure.objects.create(
+        case=legacy_case,
+        procedure_type="nao_catalogado",
+        custom_label="Procedimento legado",
+        declared_by_nir=True,
+    )
+
+    doc_neuro = user_factory("q-grp-neuro", (DOCTOR_ROLE,))
+    assign_specialties(doc_neuro, ("neuro",))
+    login_user(doc_neuro, DOCTOR_ROLE)
+    neuro_resp = client.get(reverse("doctor:queue"))
+    assert neuro_resp.status_code == 200
+    neuro_body = neuro_resp.content.decode()
+    assert str(neuro_case.case_id) in neuro_body
+    assert str(radio_case.case_id) not in neuro_body
+    assert str(legacy_case.case_id) not in neuro_body
+    assert neuro_resp.context["pending_counts"]["neuro"] == 1
+    neuro_item = next(
+        item for item in neuro_resp.context["items"] if item["case_id"] == neuro_case.case_id
+    )
+    assert neuro_item["subtypes"] == ["neuro"]
+    assert neuro_item["procedures"][0]["subtype"] == "neuro"
+
+    doc_radio = user_factory("q-grp-radio", (DOCTOR_ROLE,))
+    assign_specialties(doc_radio, ("radio",))
+    login_user(doc_radio, DOCTOR_ROLE)
+    radio_resp = client.get(reverse("doctor:queue"))
+    assert radio_resp.status_code == 200
+    radio_body = radio_resp.content.decode()
+    assert str(neuro_case.case_id) not in radio_body
+    assert str(radio_case.case_id) in radio_body
+    assert str(legacy_case.case_id) in radio_body
+    assert radio_resp.context["pending_counts"]["radio"] == 2
+
+    generalist = user_factory("q-grp-geral", (DOCTOR_ROLE,))
+    login_user(generalist, DOCTOR_ROLE)
+    all_resp = client.get(reverse("doctor:queue"))
+    assert all_resp.context["pending_counts"]["neuro"] == 1
+    assert all_resp.context["pending_counts"]["radio"] == 2
+
+    filter_neuro = client.get(reverse("doctor:queue"), {"subtype": "neuro"}).content.decode()
+    assert str(neuro_case.case_id) in filter_neuro
+    assert str(radio_case.case_id) not in filter_neuro
+    assert str(legacy_case.case_id) not in filter_neuro
+
+    filter_radio = client.get(reverse("doctor:queue"), {"subtype": "radio"}).content.decode()
+    assert str(neuro_case.case_id) not in filter_radio
+    assert str(radio_case.case_id) in filter_radio
+    assert str(legacy_case.case_id) in filter_radio
+
+    admin = user_factory("q-grp-admin", (ADMIN_ROLE,))
+    login_user(admin, ADMIN_ROLE)
+    admin_neuro = client.get(reverse("doctor:queue"), {"subtype": "neuro"}).content.decode()
+    assert str(neuro_case.case_id) in admin_neuro
+    assert str(radio_case.case_id) not in admin_neuro

@@ -2911,3 +2911,58 @@ def test_queue_and_detail_support_uncataloged_and_historical_codes(
     assert "Drenagem de abscesso" in detail_body
     assert "codigo_legado_old" in detail_body
     assert "Radiointervenção" in detail_body
+
+
+@pytest.mark.django_db
+def test_scheduler_queue_and_detail_show_group_specialty_for_uncataloged(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+) -> None:
+    """Slice 003 R3: card e detalhe do agendador exibem especialidade do grupo para nao_catalogado."""
+    from apps.cases.models import DoctorDisposition
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    scheduler = user_factory("agendador-grp-subtipo", (SCHEDULER_ROLE,))
+    _login(client, scheduler, SCHEDULER_ROLE)
+
+    neuro_case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.SCHEDULER_REQUESTED,
+        patient_name="Paciente Neuro Agendador",
+        agency_record_number="NEU-200",
+        declared_group="neurointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=neuro_case,
+        procedure_type=UNCATALOGED_PROCEDURE_TYPE,
+        custom_label="Embolização de fístula dural",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.APPROVED,
+    )
+
+    legacy_case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.SCHEDULER_REQUESTED,
+        patient_name="Paciente Legado Agendador",
+        agency_record_number="LEG-200",
+        declared_group="",
+    )
+    CaseProcedure.objects.create(
+        case=legacy_case,
+        procedure_type=UNCATALOGED_PROCEDURE_TYPE,
+        custom_label="Procedimento legado",
+        declared_by_nir=True,
+        doctor_disposition=DoctorDisposition.APPROVED,
+    )
+
+    queue_resp = client.get(reverse("scheduler:queue"))
+    assert queue_resp.status_code == 200
+    items_by_id = {item["case_id"]: item for item in queue_resp.context["items"]}
+    assert items_by_id[str(neuro_case.case_id)]["procedures"][0]["subtype"] == "neuro"
+    assert items_by_id[str(legacy_case.case_id)]["procedures"][0]["subtype"] == "radio"
+
+    neuro_ctx = build_scheduler_case_detail_context(neuro_case)
+    assert neuro_ctx["declared"][0]["subtype"] == "neuro"  # type: ignore[index]
+    legacy_ctx = build_scheduler_case_detail_context(legacy_case)
+    assert legacy_ctx["declared"][0]["subtype"] == "radio"  # type: ignore[index]

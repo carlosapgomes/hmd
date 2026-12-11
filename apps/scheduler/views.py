@@ -95,9 +95,11 @@ from apps.cases.procedure_catalog import (
     UNCATALOGED_PROCEDURE_LABEL,
     UNCATALOGED_PROCEDURE_TYPE,
     UNCATALOGED_PROFILE,
+    VALID_DOCTOR_SUBTYPES,
     get_procedure_group,
     safe_procedure_label,
 )
+from apps.cases.routing import specialties_for_declared_row
 from apps.cases.units import unit_label
 
 from .forms import (
@@ -207,8 +209,26 @@ _VALID_PROCEDURE_TYPES: frozenset[str] = frozenset(
 )
 
 
-def _procedure_subtype(procedure_type: str) -> str:
-    """Subtipo médico defensivo para cards da fila (inclui nao_catalogado e legados)."""
+_SUBTYPE_INDEX = {subtype: index for index, subtype in enumerate(VALID_DOCTOR_SUBTYPES)}
+
+
+def _procedure_subtype(
+    procedure_type: str,
+    *,
+    declared_group: str = "",
+    group_cache: dict[str, str] | None = None,
+) -> str:
+    """Subtipo médico defensivo para cards da fila (inclui nao_catalogado por grupo e legados)."""
+    if declared_group and procedure_type == UNCATALOGED_PROCEDURE_TYPE:
+        if group_cache is not None and declared_group in group_cache:
+            return group_cache[declared_group]
+        specs = specialties_for_declared_row(declared_group, procedure_type)
+        formatted = ", ".join(
+            sorted(specs, key=lambda s: (_SUBTYPE_INDEX.get(s, len(_SUBTYPE_INDEX)), s))
+        )
+        if group_cache is not None:
+            group_cache[declared_group] = formatted
+        return formatted
     profile = _PROFILE_BY_TYPE.get(procedure_type)
     if profile is not None:
         return profile.doctor_subtipo
@@ -289,6 +309,7 @@ def _queue_item(
     user: User,
     include_decider: bool = False,
     include_reappearances: bool = False,
+    group_subtype_cache: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Item de card da fila: identificação + tipos declarados + unidade + reserva.
 
@@ -336,7 +357,11 @@ def _queue_item(
         "procedures": [
             {
                 "label": safe_procedure_label(row.procedure_type, row.custom_label),
-                "subtype": _procedure_subtype(row.procedure_type),
+                "subtype": _procedure_subtype(
+                    row.procedure_type,
+                    declared_group=case.declared_group,
+                    group_cache=group_subtype_cache,
+                ),
                 "disposition_label": _DISPOSITION_LABELS.get(
                     row.doctor_disposition, row.doctor_disposition
                 ),
@@ -440,12 +465,14 @@ def _build_queue_context(request: HttpRequest) -> dict[str, object]:
             .prefetch_related("procedures")
         )
     page = Paginator(cases, QUEUE_PAGE_SIZE).get_page(request.GET.get("page", "1"))
+    group_subtype_cache: dict[str, str] = {}
     items = [
         _queue_item(
             case,
             user=user,
             include_decider=(tab == "processados"),
             include_reappearances=(tab == "aguardando"),
+            group_subtype_cache=group_subtype_cache,
         )
         for case in page.object_list
     ]

@@ -1681,3 +1681,89 @@ def test_decide_get_and_post_work_for_marked_sem_recomendacao_case(
     disposition, _reason, decided_at = _row_state(case, "nao_catalogado")
     assert disposition == DoctorDisposition.APPROVED
     assert decided_at is not None
+
+
+@pytest.mark.django_db
+def test_decision_access_and_labels_follow_declared_group_for_sem_recomendacao(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+    assign_specialties: Callable[[User, Sequence[str]], None],
+) -> None:
+    """Slice 003 R2/R3: detalhe, form, presenter e POST 403 respeitam o grupo do caso."""
+    case = Case.objects.create(
+        created_by=nir_user,
+        declared_group="neurointervencao",
+        patient_name="Paciente Neuro Decisao",
+    )
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Embolização de fístula",
+        declared_by_nir=True,
+    )
+    case.structured_data = {
+        "pedido": {
+            "procedimentos_solicitados": ["nao_catalogado"],
+            "procedimento_nao_catalogado_nome": "Embolização de fístula",
+        }
+    }
+    case.summary_text = "Resumo clínico"
+    case.policy_result = {
+        "nao_catalogado": {
+            "procedure_type": "nao_catalogado",
+            "section_id": "",
+            "recommendation": "sem_recomendacao",
+            "refusal_reasons": [],
+            "criteria": [],
+        }
+    }
+    case.suggested_action = {
+        "procedures": {"nao_catalogado": {"suggestion": "sem_recomendacao", "motivos": []}},
+        "aggregate": {"suggestion": "sem_recomendacao", "motivos": []},
+    }
+    case.save()
+    CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_ENABLED,
+        actor_type=ActorType.SYSTEM,
+        actor=None,
+        actor_role=SYSTEM_ROLE,
+        payload={"version": 1},
+    )
+    Case.objects.filter(pk=case.pk).update(status=CaseStatus.AWAITING_DOCTOR)
+    case.refresh_from_db()
+
+    ctx = build_case_detail_context(case)
+    assert ctx["declared"][0]["subtype"] == "neuro"  # type: ignore[index]
+    assert ctx["advisories"][0]["subtype"] == "neuro"  # type: ignore[index]
+
+    form = DoctorDecisionForm(case=case)
+    assert form.procedure_fields()[0]["subtype"] == "neuro"
+
+    doc_radio = user_factory("dec-grp-radio-403", (DOCTOR_ROLE,))
+    assign_specialties(doc_radio, ("radio",))
+    _login(client, doc_radio, DOCTOR_ROLE)
+    decide_url = reverse("doctor:case_decide", args=[case.case_id])
+    assert client.get(decide_url).status_code == 403
+    assert (
+        client.post(
+            decide_url,
+            data=_form_payload({"nao_catalogado": ("approved", "")}),
+        ).status_code
+        == 403
+    )
+
+    doc_neuro = user_factory("dec-grp-neuro-200", (DOCTOR_ROLE,))
+    assign_specialties(doc_neuro, ("neuro",))
+    _login(client, doc_neuro, DOCTOR_ROLE)
+    get_resp = client.get(decide_url)
+    assert get_resp.status_code == 200
+    token = _extract_lock_token(get_resp.content.decode())
+    post_resp = client.post(
+        decide_url,
+        data=_with_token(_form_payload({"nao_catalogado": ("approved", "")}), token),
+    )
+    assert post_resp.status_code == 302
+    case.refresh_from_db()
+    assert case.status == CaseStatus.SCHEDULER_REQUESTED

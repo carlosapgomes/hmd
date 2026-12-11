@@ -67,7 +67,7 @@ from apps.cases.procedure_catalog import (
 )
 from apps.cases.procedure_review import build_doctor_confirmation_notice
 from apps.cases.reappearance import PRIOR_ORIGIN_LABELS
-from apps.cases.routing import FALLBACK_SPECIALTY
+from apps.cases.routing import FALLBACK_SPECIALTY, get_specialties_for_group
 from apps.pipeline.prior_case import lookup_prior_case_context
 
 # Ordem canônica do catálogo (mesma regra de ``apps/cases/procedures.py``) para
@@ -153,8 +153,12 @@ def _declared_group_label(declared_group: str) -> str:
         return declared_group
 
 
-def _specialties_label_map(procedure_types: list[str] | tuple[str, ...]) -> dict[str, str]:
-    """Carrega em 1 query o rótulo de especialidades M:N por procedimento."""
+def _specialties_label_map(
+    procedure_types: list[str] | tuple[str, ...],
+    *,
+    declared_group: str = "",
+) -> dict[str, str]:
+    """Carrega o rótulo de especialidades M:N por procedimento (ou grupo para nao_catalogado)."""
     if not procedure_types:
         return {}
     by_type: dict[str, set[str]] = {}
@@ -164,7 +168,10 @@ def _specialties_label_map(procedure_types: list[str] | tuple[str, ...]) -> dict
         by_type.setdefault(pt, set()).add(specialty_name)
     result: dict[str, str] = {}
     for pt in procedure_types:
-        specs = by_type.get(pt) or {FALLBACK_SPECIALTY}
+        if declared_group and pt == UNCATALOGED_PROCEDURE_TYPE:
+            specs: set[str] | frozenset[str] = get_specialties_for_group(declared_group)
+        else:
+            specs = by_type.get(pt) or {FALLBACK_SPECIALTY}
         ordered = sorted(specs, key=lambda s: (_SUBTYPE_INDEX.get(s, len(_SUBTYPE_INDEX)), s))
         result[pt] = ", ".join(ordered)
     return result
@@ -520,8 +527,12 @@ def build_case_detail_context(case: Case) -> dict[str, object]:
     procedures_suggestions = suggestions.get("procedures")
     procedures_map = procedures_suggestions if isinstance(procedures_suggestions, dict) else {}
 
-    all_types = [row.procedure_type for row in rows]
-    specialties_map = _specialties_label_map(all_types)
+    extra_rows = sorted(
+        (row for row in rows if not row.declared_by_nir),
+        key=lambda row: _CATALOG_ORDER.get(row.procedure_type, len(_CATALOG_ORDER)),
+    )
+    specialties_map = _specialties_label_map(declared_types, declared_group=case.declared_group)
+    extra_specialties_map = _specialties_label_map([row.procedure_type for row in extra_rows])
     declared: list[dict[str, object]] = []
     for procedure_type in declared_types:
         row = rows_by_type.get(procedure_type)
@@ -544,16 +555,12 @@ def build_case_detail_context(case: Case) -> dict[str, object]:
         )
     # Rows detectadas não-declaradas (bypass da divergência: a row permanece) —
     # entram no fim do card, na ordem canônica do catálogo.
-    extra_rows = sorted(
-        (row for row in rows if not row.declared_by_nir),
-        key=lambda row: _CATALOG_ORDER.get(row.procedure_type, len(_CATALOG_ORDER)),
-    )
     for row in extra_rows:
         declared.append(
             {
                 "procedure_type": row.procedure_type,
                 "label": _procedure_label(row.procedure_type, row.custom_label),
-                "subtype": specialties_map.get(row.procedure_type, FALLBACK_SPECIALTY),
+                "subtype": extra_specialties_map.get(row.procedure_type, FALLBACK_SPECIALTY),
                 "is_declared": False,
                 "detection": row.detection_status,
                 "disposition": row.doctor_disposition,

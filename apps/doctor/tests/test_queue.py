@@ -1630,13 +1630,13 @@ def test_queue_detail_and_form_support_uncataloged_and_legacy_without_keyerror(
     assert format_procedure_selection(("nao_catalogado",)) == "Procedimento não catalogado"
 
     detail_ctx = build_case_detail_context(case)
-    assert detail_ctx["declared"][0]["label"] == "Embolização esplênica"  # type: ignore[index]
+    assert detail_ctx["declared"][0]["label"] == "Sem recomendação — Embolização esplênica"  # type: ignore[index]
     assert detail_ctx["declared"][0]["subtype"] == "radio"  # type: ignore[index]
     assert detail_ctx["advisories"][0]["recommendation_label"] == "Sem recomendação"  # type: ignore[index]
 
     form = DoctorDecisionForm(case=case)
     fields = form.procedure_fields()
-    assert fields[0]["label"] == "Embolização esplênica"
+    assert fields[0]["label"] == "Sem recomendação — Embolização esplênica"
     assert fields[0]["subtype"] == "radio"
 
     # Código histórico fora do catálogo atual não deve lançar KeyError
@@ -1725,6 +1725,8 @@ def test_queue_routes_sem_recomendacao_by_declared_group_and_subtype_filter(
     )
     assert neuro_item["subtypes"] == ["neuro"]
     assert neuro_item["procedures"][0]["subtype"] == "neuro"
+    assert neuro_item["procedures"][0]["label"] == "Sem recomendação — Embolização MAV"
+    assert "Sem recomendação — Embolização MAV" in neuro_body
 
     doc_radio = user_factory("q-grp-radio", (DOCTOR_ROLE,))
     assign_specialties(doc_radio, ("radio",))

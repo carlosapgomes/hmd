@@ -62,8 +62,8 @@ from apps.cases.procedure_catalog import (
     PROCEDURE_PROFILES,
     UNCATALOGED_PROCEDURE_TYPE,
     VALID_DOCTOR_SUBTYPES,
+    display_procedure_label,
     get_procedure_group,
-    safe_procedure_label,
 )
 from apps.cases.procedure_review import build_doctor_confirmation_notice
 from apps.cases.reappearance import PRIOR_ORIGIN_LABELS
@@ -140,7 +140,7 @@ def _lines_as_strs(lines: list[object]) -> list[str]:
 
 
 def _procedure_label(procedure_type: str, custom_label: str = "") -> str:
-    return safe_procedure_label(procedure_type, custom_label)
+    return display_procedure_label(procedure_type, custom_label)
 
 
 def _declared_group_label(declared_group: str) -> str:

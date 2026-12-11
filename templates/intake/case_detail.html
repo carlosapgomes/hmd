@@ -235,6 +235,12 @@
         {% endif %}
 
         <h2 class="h6 text-muted text-uppercase mb-2">Procedimentos do caso</h2>
+        {% if declared_group_label %}
+        <p class="small mb-2">
+          <strong>Grupo declarado:</strong>
+          <span class="badge rounded-pill text-bg-light border">{{ declared_group_label }}</span>
+        </p>
+        {% endif %}
         {% if procedure_rows %}
         <ul class="list-unstyled mb-3">
           {% for row in procedure_rows %}
@@ -392,6 +398,12 @@
             <strong>Confirme o grupo</strong> — manter ou trocar por um dos
             7 grupos SUREM — para solicitar nova extração e análise do
             mesmo caso, sem exigir novo upload.
+          </p>
+          <p class="small text-muted mb-3">
+            Mantendo ou trocando o grupo, o caso recomenda apenas os exames do grupo
+            confirmado; sem nenhum exame do grupo na nova extração, o caso segue
+            <strong>«Sem recomendação»</strong> para a fila médica desse grupo.
+            Radiointervenção é escolha sua — o sistema nunca troca o grupo do caso.
           </p>
           {% if declared_group_label or procedure_rows %}
           <div class="mb-3 small">

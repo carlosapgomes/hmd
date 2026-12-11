@@ -121,9 +121,15 @@
         SUREM entre os 7 grupos (manter o atual ou trocar), informe a
         justificativa (1–500 caracteres) e marque a
         leitura do relatório principal. Sem upload novo: a confirmação solicita
-        nova extração e análise do mesmo caso, com registro na trilha. A
-        liberação simples (bypass) desses casos é recusada; casos anteriores
-        mantêm o fluxo antigo.
+        nova extração e análise do mesmo caso, com registro na trilha. Mantendo
+        ou trocando o grupo, a análise recomenda apenas os exames do grupo
+        confirmado; sem nenhum exame do grupo na nova extração, o caso segue
+        <strong>Sem recomendação</strong> para a fila médica do grupo confirmado.
+        O sistema <strong>nunca troca o grupo</strong> do caso: <em>Radiointervenção</em>
+        é escolha explícita do NIR e só retém para revisão quando houver
+        exame cadastrado de fora do grupo (e nenhum exame do grupo). A liberação
+        simples (bypass) desses casos é recusada; casos anteriores mantêm o
+        fluxo antigo.
       </li>
       <li>
         <strong>Recuperação do processamento</strong>: a confirmação é
@@ -254,10 +260,13 @@
       <li>
         <strong>Confirmação do NIR</strong>: nos casos novos com divergência
         resolvida pelo NIR, o detalhe e a página de decisão mostram o card
-        <em>Procedimento confirmado pelo NIR</em> — procedimento confirmado,
+        <em>Procedimento confirmado pelo NIR</em> — grupo ou procedimento confirmado,
         seleção mantida ou trocada, declaração anterior, detecção automática
         original e, quando diferente, a nova detecção (inclusive quando nada
-        foi detectado), autor, data e justificativa. O aviso é consultivo:
+        foi detectado), desfecho <strong>Sem recomendação</strong> na fila médica
+        do grupo confirmado (quando nenhum exame do grupo é detectado na nova
+        extração), eventuais exames ignorados fora do grupo, autor, data e
+        justificativa. O aviso é consultivo:
         a confirmação do NIR não é aprovação clínica — a decisão permanece
         com o médico e uma recomendação de recusa nunca bloqueia uma aprovação
         com reserva válida.

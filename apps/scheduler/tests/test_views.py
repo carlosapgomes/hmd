@@ -2960,9 +2960,17 @@ def test_scheduler_queue_and_detail_show_group_specialty_for_uncataloged(
     assert queue_resp.status_code == 200
     items_by_id = {item["case_id"]: item for item in queue_resp.context["items"]}
     assert items_by_id[str(neuro_case.case_id)]["procedures"][0]["subtype"] == "neuro"
+    assert (
+        items_by_id[str(neuro_case.case_id)]["procedures"][0]["label"]
+        == "Sem recomendação — Embolização de fístula dural"
+    )
     assert items_by_id[str(legacy_case.case_id)]["procedures"][0]["subtype"] == "radio"
 
     neuro_ctx = build_scheduler_case_detail_context(neuro_case)
     assert neuro_ctx["declared"][0]["subtype"] == "neuro"  # type: ignore[index]
+    assert (
+        neuro_ctx["declared"][0]["label"]  # type: ignore[index]
+        == "Sem recomendação — Embolização de fístula dural"
+    )
     legacy_ctx = build_scheduler_case_detail_context(legacy_case)
     assert legacy_ctx["declared"][0]["subtype"] == "radio"  # type: ignore[index]

@@ -23,7 +23,10 @@ from typing import Any
 from django import forms
 
 from apps.cases.models import Case, CaseProcedure, DoctorDisposition
-from apps.cases.procedure_catalog import VALID_DOCTOR_SUBTYPES, safe_procedure_label
+from apps.cases.procedure_catalog import (
+    VALID_DOCTOR_SUBTYPES,
+    display_procedure_label,
+)
 from apps.cases.procedures import get_declared_procedure_types
 from apps.cases.routing import specialties_for_declared_row
 
@@ -74,7 +77,7 @@ class DoctorDecisionForm(forms.Form):
                 ).values_list("procedure_type", "custom_label")
             )
         self._labels_by_type = {
-            pt: safe_procedure_label(pt, custom_labels.get(pt, "")) for pt in declared_types
+            pt: display_procedure_label(pt, custom_labels.get(pt, "")) for pt in declared_types
         }
         self._subtypes_by_type = self._load_subtypes(
             declared_types,
@@ -125,7 +128,9 @@ class DoctorDecisionForm(forms.Form):
         if cleaned is None:
             cleaned = {}
         for procedure_type in self.declared_types:
-            label = self._labels_by_type.get(procedure_type, safe_procedure_label(procedure_type))
+            label = self._labels_by_type.get(
+                procedure_type, display_procedure_label(procedure_type)
+            )
             disposition = str(
                 cleaned.get(self._field_name(procedure_type, _DISPOSITION_SUFFIX)) or ""
             )
@@ -171,7 +176,7 @@ class DoctorDecisionForm(forms.Form):
         return [
             {
                 "label": self._labels_by_type.get(
-                    procedure_type, safe_procedure_label(procedure_type)
+                    procedure_type, display_procedure_label(procedure_type)
                 ),
                 "subtype": self._subtypes_by_type.get(procedure_type, ""),
                 "disposition_field": self[self._field_name(procedure_type, _DISPOSITION_SUFFIX)],

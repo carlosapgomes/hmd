@@ -402,3 +402,31 @@ def test_detail_without_reconciliation_shows_only_origin(
     assert "Detectado" not in body
     assert "Não detectado" not in body
     assert "Detectado na extração" not in body
+
+
+@pytest.mark.django_db
+def test_nir_case_detail_displays_sem_recomendacao_display_label(
+    client: Client, nir_user: User
+) -> None:
+    """Slice 004 R1/R2: detalhe do NIR exibe 'Sem recomendação — <rótulo>' e o grupo."""
+    from apps.cases.models import CaseProcedure, DetectionStatus
+
+    case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        patient_name="Paciente Sem Rec NIR",
+        agency_record_number="NIR-SR-1",
+        declared_group="neurointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Cateterismo cardíaco",
+        declared_by_nir=True,
+        detection_status=DetectionStatus.NOT_DETECTED,
+    )
+
+    client.force_login(nir_user)
+    body = client.get(reverse("intake:case_detail", args=[case.case_id])).content.decode()
+    assert "Neurointervenção" in body
+    assert "Sem recomendação — Cateterismo cardíaco" in body

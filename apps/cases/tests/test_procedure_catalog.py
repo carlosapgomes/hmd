@@ -358,3 +358,24 @@ def test_safe_procedure_label() -> None:
     )
     assert safe_procedure_label("codigo_legado_removido") == "codigo_legado_removido"
     assert safe_procedure_label("codigo_legado_removido", custom_label="Legado") == "Legado"
+
+
+def test_display_procedure_label() -> None:
+    """Slice 004 R1: display_procedure_label prefixa 'Sem recomendação — ' apenas para nao_catalogado."""
+    from apps.cases.procedure_catalog import display_procedure_label
+
+    assert display_procedure_label("cat_cardiaco") == "Cateterismo cardíaco"
+    assert (
+        display_procedure_label("nao_catalogado", custom_label="Embolização esplênica")
+        == "Sem recomendação — Embolização esplênica"
+    )
+    assert (
+        display_procedure_label("nao_catalogado")
+        == "Sem recomendação — Procedimento não catalogado"
+    )
+    assert (
+        display_procedure_label("nao_catalogado", custom_label="   ")
+        == "Sem recomendação — Procedimento não catalogado"
+    )
+    assert display_procedure_label("codigo_legado_removido") == "codigo_legado_removido"
+    assert display_procedure_label("codigo_legado_removido", custom_label="Legado") == "Legado"

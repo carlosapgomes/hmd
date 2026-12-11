@@ -250,3 +250,14 @@ class TestManualSuremGroups:
         assert "SUREM" in body
         assert "Sem recomendação" in body
         assert "não catalogado" in body
+
+    def test_manual_explains_group_resolution_and_radio_without_gate(
+        self, client: Client, nir_user: User
+    ) -> None:
+        """Slice 004 R5: manual descreve Radiointervenção sem gate e sem troca automática de grupo."""
+        body = _manual_body(client, nir_user)
+
+        assert "nunca troca o grupo" in body
+        assert "Radiointervenção" in body
+        assert "exame cadastrado de fora" in body or "exame catalogado de outro grupo" in body
+        assert "fila médica do grupo confirmado" in body

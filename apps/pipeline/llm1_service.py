@@ -811,7 +811,7 @@ def run_llm1_extraction(
                                 current,
                                 effective_types=(),
                                 detected_types=detected_types,
-                                custom_label=reconciliation.custom_label,
+                                custom_label=custom_label,
                                 user=user,
                                 role=role,
                             )

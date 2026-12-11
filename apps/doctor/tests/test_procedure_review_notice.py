@@ -430,3 +430,71 @@ def test_inconsistent_marked_case_refuses_work_post(
     row = case.procedures.get(procedure_type=CONFIRMED_C)
     assert row.doctor_disposition == "pending"
     assert case.events.count() == events_before
+
+
+@pytest.mark.django_db
+def test_notice_renders_sem_recomendacao_outcome_and_ignored_and_preserves_historical(
+    client: Client, nir_user: User, doctor_user: User
+) -> None:
+    """Slice 004 R3: aviso exibe desfecho sem_recomendacao, ignorados e preserva histórico."""
+    from apps.cases.procedure_review import build_doctor_confirmation_notice
+
+    case = _make_marked_case(nir_user, declared=DECLARED_A)
+    Case.objects.filter(pk=case.pk).update(declared_group="neurointervencao")
+    review = latest_review_event(case)
+    assert review is not None
+    conf = CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
+        actor=nir_user,
+        actor_role=NIR_ROLE,
+        payload={
+            "confirmed_group": "neurointervencao",
+            "previous_declared_group": "neurointervencao",
+            "selection_changed": False,
+            "review_event_id": review.pk,
+            "justification": "Mantido grupo neurointervencao.",
+        },
+    )
+    applied = CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED,
+        actor=nir_user,
+        actor_role=NIR_ROLE,
+        payload={
+            "confirmation_event_id": conf.pk,
+            "outcome": "sem_recomendacao",
+            "confirmed_group": "neurointervencao",
+            "effective_procedures": ["nao_catalogado"],
+            "automatic_procedures": ["cat_cardiaco"],
+            "ignored_procedures": ["cat_cardiaco"],
+        },
+    )
+    notice = build_doctor_confirmation_notice(case)
+    assert notice is not None
+    assert notice["outcome"] == "sem_recomendacao"
+    assert notice["ignored"] == ("Cateterismo cardíaco",)
+    assert (
+        notice["sem_recomendacao_text"]
+        == "nenhum exame do grupo confirmado foi detectado na nova extração — "
+        "o caso segue sem recomendação em Neurointervenção"
+    )
+
+    _login(client, doctor_user, DOCTOR_ROLE)
+    body = client.get(reverse("doctor:case_detail", args=[case.case_id])).content.decode()
+    assert "nenhum exame do grupo confirmado foi detectado na nova extração" in body
+    assert "Cateterismo cardíaco" in body
+
+    # Histórico sem outcome/ignored_procedures e com fallback_catch_all=True segue legível.
+    CaseEvent.objects.filter(pk=applied.pk).update(
+        payload={
+            "confirmation_event_id": conf.pk,
+            "effective_procedures": ["nao_catalogado"],
+            "automatic_procedures": [],
+            "fallback_catch_all": True,
+        }
+    )
+    historical_notice = build_doctor_confirmation_notice(case)
+    assert historical_notice is not None
+    assert historical_notice["ignored"] == ()
+    assert historical_notice["outcome"] == ""

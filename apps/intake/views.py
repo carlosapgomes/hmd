@@ -81,8 +81,8 @@ from apps.cases.navigation import resolve_safe_next_url
 from apps.cases.procedure_catalog import (
     PROCEDURE_GROUPS,
     PROCEDURE_PROFILES,
+    display_procedure_label,
     get_procedure_group,
-    safe_procedure_label,
 )
 from apps.cases.procedure_review import (
     has_procedure_review_marker,
@@ -225,9 +225,13 @@ def _my_cases_procedure_labels(case: Case) -> list[str]:
     if not rows:
         return []
     if case.declared_group:
-        relevant = [row for row in rows if row.detection_status != DetectionStatus.NOT_DETECTED]
-        if not relevant:
-            relevant = rows
+        declared_rows = [row for row in rows if row.declared_by_nir]
+        if declared_rows:
+            relevant = declared_rows
+        else:
+            relevant = [row for row in rows if row.detection_status != DetectionStatus.NOT_DETECTED]
+            if not relevant:
+                relevant = rows
     else:
         relevant = [row for row in rows if row.declared_by_nir]
     ordered = sorted(
@@ -237,7 +241,7 @@ def _my_cases_procedure_labels(case: Case) -> list[str]:
             row.procedure_type,
         ),
     )
-    return [safe_procedure_label(row.procedure_type, row.custom_label) for row in ordered]
+    return [display_procedure_label(row.procedure_type, row.custom_label) for row in ordered]
 
 
 def _procedure_rows(case: Case) -> list[dict[str, object]]:
@@ -259,7 +263,9 @@ def _procedure_rows(case: Case) -> list[dict[str, object]]:
     ordered_types.extend(sorted(set(rows_by_type) - set(_PROCEDURE_LABELS_BY_TYPE)))
     return [
         {
-            "label": _PROCEDURE_LABELS_BY_TYPE.get(procedure_type, procedure_type),
+            "label": display_procedure_label(
+                procedure_type, rows_by_type[procedure_type].custom_label
+            ),
             "is_declared": rows_by_type[procedure_type].declared_by_nir,
             "detection": (
                 rows_by_type[procedure_type].detection_status
@@ -312,7 +318,7 @@ def _procedure_decisions(case: Case) -> list[dict[str, str]]:
         disposition = row.doctor_disposition
         decisions.append(
             {
-                "label": label,
+                "label": display_procedure_label(procedure_type, row.custom_label),
                 "disposition": disposition,
                 "disposition_label": _DISPOSITION_LABELS.get(disposition, disposition),
                 "reason": row.doctor_reason,

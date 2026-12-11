@@ -37,8 +37,8 @@ from apps.cases.procedure_catalog import (
     UNCATALOGED_PROCEDURE_TYPE,
     UNCATALOGED_PROFILE,
     VALID_DOCTOR_SUBTYPES,
+    display_procedure_label,
     get_procedure_group,
-    safe_procedure_label,
 )
 from apps.cases.procedures import get_declared_procedure_types
 from apps.cases.routing import specialties_for_declared_row
@@ -56,7 +56,7 @@ _DATETIME_DISPLAY_FORMAT = "%d/%m/%Y %H:%M"
 
 def _procedure_label(procedure_type: str, custom_label: str = "") -> str:
     """Rótulo legível do procedimento (inclui custom_label e códigos históricos)."""
-    return safe_procedure_label(procedure_type, custom_label)
+    return display_procedure_label(procedure_type, custom_label)
 
 
 def _procedure_subtype(procedure_type: str, *, declared_group: str = "") -> str:

@@ -96,8 +96,8 @@ from apps.cases.procedure_catalog import (
     UNCATALOGED_PROCEDURE_TYPE,
     UNCATALOGED_PROFILE,
     VALID_DOCTOR_SUBTYPES,
+    display_procedure_label,
     get_procedure_group,
-    safe_procedure_label,
 )
 from apps.cases.routing import specialties_for_declared_row
 from apps.cases.units import unit_label
@@ -356,7 +356,7 @@ def _queue_item(
         "declared_group_label": _declared_group_label(case.declared_group),
         "procedures": [
             {
-                "label": safe_procedure_label(row.procedure_type, row.custom_label),
+                "label": display_procedure_label(row.procedure_type, row.custom_label),
                 "subtype": _procedure_subtype(
                     row.procedure_type,
                     declared_group=case.declared_group,

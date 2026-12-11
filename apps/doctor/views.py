@@ -99,7 +99,7 @@ from apps.cases.procedure_catalog import (
     PROCEDURE_PROFILES,
     UNCATALOGED_PROCEDURE_TYPE,
     VALID_DOCTOR_SUBTYPES,
-    safe_procedure_label,
+    display_procedure_label,
 )
 from apps.cases.procedure_review import has_procedure_review_marker, is_processing_complete
 from apps.cases.procedures import get_declared_procedure_types, record_doctor_procedure_decisions
@@ -474,7 +474,7 @@ def _queue_item(
         "lock": compute_lock_display(case, user),
         "procedures": [
             {
-                "label": safe_procedure_label(row.procedure_type, row.custom_label),
+                "label": display_procedure_label(row.procedure_type, row.custom_label),
                 "subtype": ", ".join(specs),
                 "disposition": row.doctor_disposition,
                 "disposition_label": _DISPOSITION_LABELS.get(

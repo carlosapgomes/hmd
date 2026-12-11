@@ -1666,7 +1666,7 @@ def test_decide_get_and_post_work_for_marked_sem_recomendacao_case(
     get_resp = client.get(get_url)
     assert get_resp.status_code == 200
     body = get_resp.content.decode()
-    assert "Sem recomendação" in body
+    assert "Sem recomendação — Procedimento não catalogado" in body
     assert 'name="procedure_nao_catalogado__disposition"' in body
     assert "processamento inconsistente" not in body.lower()
 

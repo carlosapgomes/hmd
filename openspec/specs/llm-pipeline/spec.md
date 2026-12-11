@@ -56,56 +56,9 @@ A LLM1 SHALL extrair de `anonymized_text` um artefato estruturado validado por s
 - **WHEN** a LLM1 executa
 - **THEN** retorna `nao_catalogado` e preenche `procedimento_nao_catalogado_nome` com `evidence_spans`
 
-### Requirement: Reconciliação declarado×detectado com gate de divergência
-
-Para casos com `declared_group`, o pipeline SHALL verificar se existe ao menos 1 procedimento detectado e se todos pertencem ao grupo declarado (múltiplos procedimentos no mesmo grupo passam sem divergência; `nao_catalogado` é compatível apenas com `radiointervencao`). Havendo 0 detectados ou procedimento fora do grupo sem confirmação vigente, o caso SHALL permanecer retido em `LLM_EXTRACTING` com `procedure_divergence`. Após confirmação humana de grupo, se a re-extração não encontrar procedimento compatível com o grupo confirmado, o caso SHALL resolver em fallback catch-all como `nao_catalogado` sob `radiointervencao`. Casos históricos sem `declared_group` preservam o fluxo legado.
-
-#### Scenario: Declaração e detecção coincidem
-- **GIVEN** um caso com `art_perif` declarado e detectado na extração
-- **WHEN** a reconciliação executa
-- **THEN** a row do procedimento fica `detected` e o pipeline prossegue sem retenção
-
-#### Scenario: Divergência retém o caso para o NIR
-- **GIVEN** um caso com `art_perif` declarado e `nefrostomia` detectado (não declarado), sem confirmação válida
-- **WHEN** a reconciliação executa
-- **THEN** o caso permanece em `LLM_EXTRACTING` com flag de revisão e motivo de divergência na trilha, sem avançar
-
-#### Scenario: Liberação da divergência avança com declarado
-- **GIVEN** caso histórico sem o novo contrato e retido por divergência
-- **WHEN** o NIR libera pelo contrato anterior
-- **THEN** o caso avança para a sumarização com evento de bypass, mantendo o conjunto declarado, sem registrar confirmação humana nova
-
-#### Scenario: Mesma detecção divergente não repete a revisão após confirmação
-- **GIVEN** caso novo em que o NIR confirmou A e a fonte/revisão não mudaram
-- **WHEN** a nova extração volta a detectar B ou nenhum procedimento
-- **THEN** A dirige a análise, a diferença automática permanece auditada e nenhuma nova retenção é criada apenas por essa divergência
-
-#### Scenario: Confirmação inválida não dispensa o gate
-- **GIVEN** confirmação cuja revisão ou declaração não corresponde mais ao caso, mantendo fonte, texto anonimizado e mapa íntegros
-- **WHEN** o pipeline reconcilia
-- **THEN** a confirmação é invalidada de forma auditável e, havendo divergência, a revisão NIR volta a ser exigida em vez de aplicar autorização antiga; sem divergência, a análise automática pode prosseguir
-
-#### Scenario: Múltiplos procedimentos dentro do grupo passam sem divergência
-
-- **GIVEN** um caso declarado como `cardiologia` com `cat_cardiaco` e `angio_coronariana` detectados
-- **WHEN** a reconciliação executa
-- **THEN** ambos os procedimentos são gravados como efetivos e o pipeline avança sem retenção
-
-#### Scenario: Procedimento fora do grupo ou detecção vazia retém o caso
-
-- **GIVEN** um caso declarado como `cardiologia` em que o LLM1 detecta `nefrostomia` ou lista vazia
-- **WHEN** a reconciliação executa sem confirmação humana vigente
-- **THEN** o caso permanece retido em `LLM_EXTRACTING` com `procedure_divergence`
-
-#### Scenario: Confirmação sem detecção compatível cai no fallback catch-all
-
-- **GIVEN** um caso reprocessado após confirmação NIR de `angioplastia_membros` em que o LLM1 detecta lista vazia ou procedimento de outro grupo
-- **WHEN** a reconciliação pós-confirmação executa
-- **THEN** o caso resolve como `nao_catalogado` sob `radiointervencao` e avança para sumarização sem nova retenção
-
 ### Requirement: Recomendação consultiva determinística por procedimento
 
-O sistema SHALL avaliar, para cada procedimento efetivo do caso, critérios clínicos determinísticos a partir do artefato extraído: thresholds da seção S1–S8 quando catalogado e requisitos gerais informativos sempre. O resultado global por procedimento SHALL ser `recomenda_aceitar`, `recomenda_recusar` ou `sem_recomendacao`. Procedimentos `nao_catalogado` (ou resolvidos via fallback catch-all) SHALL produzir `sem_recomendacao`, mantendo a avaliação completa dos requisitos gerais informativos. A policy nunca bloqueia a decisão médica.
+O sistema SHALL avaliar, para cada procedimento efetivo do caso, critérios clínicos determinísticos a partir do artefato extraído: thresholds da seção S1–S8 quando catalogado e requisitos gerais informativos sempre. O resultado global por procedimento SHALL ser `recomenda_aceitar`, `recomenda_recusar` ou `sem_recomendacao`. Procedimentos `nao_catalogado` e a linha «Sem recomendação» de um grupo SHALL produzir `sem_recomendacao`, mantendo a avaliação completa dos requisitos gerais informativos. A policy nunca bloqueia a decisão médica.
 
 #### Scenario: Critério fora do threshold gera alerta
 
@@ -136,6 +89,12 @@ O sistema SHALL avaliar, para cada procedimento efetivo do caso, critérios clí
 - **GIVEN** um procedimento `cat_cardiaco` com plaquetas abaixo de 100.000
 - **WHEN** a policy avalia
 - **THEN** o critério de plaquetas gera `alerta` e a recomendação global é `recomenda_recusar`
+
+#### Scenario: Linha Sem recomendação de grupo recebe sem_recomendacao
+
+- **GIVEN** caso cujo desfecho em `neurointervencao` abriu a linha «Sem recomendação», com jejum não informado no artefato
+- **WHEN** a policy avalia
+- **THEN** a linha produz `sem_recomendacao` e mantém os requisitos gerais informativos do caso, sem critério de seção S1–S8
 
 ### Requirement: Prior-case com fallback por nome e nascimento
 
@@ -186,7 +145,7 @@ O sistema SHALL localizar contexto de decisões anteriores por procedimento usan
 
 ### Requirement: Sumarização com policy determinística prevalecendo
 
-A LLM2 SHALL produzir o sumário clínico (incluindo resultados de exames encontrados) e a sugestão por procedimento (`aceitar`, `recusar` ou `sem_recomendacao`), recebendo apenas conteúdo anonimizado. Quando a policy retornar `recomenda_recusar`, prevalece `recusar`; quando a policy retornar `sem_recomendacao`, a sugestão persistida SHALL ser `sem_recomendacao`. Justificativa livre de confirmação não é enviada ao LLM.
+A LLM2 SHALL produzir o sumário clínico (incluindo resultados de exames encontrados) e a sugestão por procedimento (`aceitar`, `recusar` ou `sem_recomendacao`), recebendo apenas conteúdo anonimizado. Quando a policy retornar `recomenda_recusar`, prevalece `recusar`; quando a policy retornar `sem_recomendacao`, a sugestão persistida SHALL ser `sem_recomendacao`. Sugestão `sem_recomendacao` do LLM para procedimento cuja policy não a emitiu SHALL ser rejeitada. Justificativa livre de confirmação não é enviada ao LLM.
 
 #### Scenario: Policy de recusa prevalece sobre sugestão do LLM
 - **GIVEN** um procedimento cuja policy recomenda recusar e uma resposta LLM2 sugerindo aceitar
@@ -219,9 +178,21 @@ A LLM2 SHALL produzir o sumário clínico (incluindo resultados de exames encont
 - **WHEN** a LLM2 conclui a sumarização
 - **THEN** o sumário apresenta os achados e exames do relatório e a sugestão persistida é `sem_recomendacao`
 
+#### Scenario: Sem recomendação do LLM sem policy correspondente é rejeitada
+
+- **GIVEN** procedimento catalogado cuja policy recomenda aceitar e resposta LLM2 sugerindo `sem_recomendacao`
+- **WHEN** a resposta é validada
+- **THEN** ela é tratada como resposta inválida (retry corretivo único e, esgotado, falha tipada), nunca persistida como sugestão do procedimento
+
+#### Scenario: Contexto técnico de confirmação de grupo nomeia o grupo
+
+- **GIVEN** caso cuja confirmação vigente é de grupo e cujo desfecho foi «Sem recomendação»
+- **WHEN** a chamada LLM2 é montada
+- **THEN** o contexto técnico cita o grupo confirmado e a ausência de exame do grupo na nova extração, sem nomear procedimento confirmado que o NIR não escolheu e sem justificativa ou autor
+
 ### Requirement: Processamento assíncrono no cluster llm
 
-Ao entrar em `LLM_EXTRACTING`, o caso SHALL ter o pipeline enfileirado no cluster `llm`. Nos novos envios, pedido de reprocessamento após confirmação SHALL executar novamente extração, reconciliação, policy, prior-case e sumarização, sob exclusividade de mutação e após commit, sem reextrair PDF. A task SHALL registrar etapas e ser idempotente quanto aos efeitos concluídos; retomada histórica em `LLM_SUMMARIZING` continua sem refazer LLM1. O caso SHALL chegar a `AWAITING_DOCTOR` apenas com extração válida, resumo não vazio e análise completa do conjunto efetivo, sem retenção pendente. Falha em etapa leva a `FAILED` com motivo auditável, nunca a encaminhamento do relatório puro.
+Ao entrar em `LLM_EXTRACTING`, o caso SHALL ter o pipeline enfileirado no cluster `llm`. Nos novos envios, pedido de reprocessamento após confirmação SHALL executar novamente extração, reconciliação, policy, prior-case e sumarização, sob exclusividade de mutação e após commit, sem reextrair PDF. A task SHALL registrar etapas e ser idempotente quanto aos efeitos concluídos; retomada histórica em `LLM_SUMMARIZING` continua sem refazer LLM1. O caso SHALL chegar a `AWAITING_DOCTOR` apenas com extração válida, resumo não vazio e análise completa do conjunto efetivo (recomendação e sugestão podendo ser `recomenda_aceitar`, `recomenda_recusar` ou `sem_recomendacao`), sem retenção pendente. Falha em etapa leva a `FAILED` com motivo auditável, nunca a encaminhamento do relatório puro.
 
 #### Scenario: Pipeline completo leva à fila médica
 - **GIVEN** um caso que entra em `LLM_EXTRACTING` com texto anonimizado e sem divergência
@@ -252,6 +223,21 @@ Ao entrar em `LLM_EXTRACTING`, o caso SHALL ter o pipeline enfileirado no cluste
 - **GIVEN** caso novo sem extração válida, resumo vazio ou só de espaços, policy incompleta ou sugestões que não cobrem exatamente o confirmado
 - **WHEN** tenta concluir o processamento
 - **THEN** não emite chegada à fila médica, não aceita resultados antigos como substitutos e registra a falha
+
+#### Scenario: Sem recomendação é análise completa
+- **GIVEN** caso novo cujo conjunto efetivo é `nao_catalogado`, com extração válida, resumo não vazio e policy, sugestão por procedimento e agregado todos em `sem_recomendacao`
+- **WHEN** o pipeline tenta concluir a sumarização
+- **THEN** o caso chega a `AWAITING_DOCTOR` sem evento de falha, e `sem_recomendacao` não é tratado como análise ausente nem convertido em `recomenda_aceitar`
+
+#### Scenario: Sem recomendação só vale quando a policy o emite
+- **GIVEN** caso novo cujo procedimento catalogado tem policy `recomenda_aceitar` e sugestão persistida `sem_recomendacao`, ou cujo procedimento tem policy `sem_recomendacao` e sugestão `aceitar`
+- **WHEN** o pipeline tenta concluir a sumarização
+- **THEN** a conclusão é recusada com motivo auditável e o caso não chega à fila médica
+
+#### Scenario: Agregado divergente continua recusado
+- **GIVEN** caso novo com um procedimento com sugestão `recusar` e agregado `aceitar`, ou com procedimento em `sem_recomendacao` e agregado `recusar` sem nenhum procedimento recusado, ou com todos os procedimentos decididos entre `aceitar` e um agregado `sem_recomendacao`
+- **WHEN** o pipeline tenta concluir a sumarização
+- **THEN** a conclusão é recusada com motivo auditável e o caso não chega à fila médica
 
 #### Scenario: Erro de LLM nunca encaminha relatório puro
 - **GIVEN** caso confirmado em reprocessamento
@@ -381,3 +367,150 @@ Os prompts versionados do LLM2 SHALL instruir o modelo a listar, no `summary_tex
 - **GIVEN** um banco sem registros em `PromptTemplate`
 - **WHEN** a migration é aplicada seguida de `seed_prompts`
 - **THEN** cada prompt nasce diretamente na v1 ativa com o conteúdo atualizado, sem violar a constraint única de ativo por nome
+
+### Requirement: Reconciliação por procedimento declarado (fluxo legado)
+
+Casos sem `declared_group` SHALL preservar a reconciliação por procedimento declarado: coincidência entre declarado e detectado prossegue; divergência retém o caso em `LLM_EXTRACTING` com `procedure_divergence`; a liberação pelo contrato anterior avança com o conjunto declarado; confirmação humana vigente dirige a análise sem nova retenção; confirmação inválida é invalidada de forma auditada e, havendo divergência, volta a exigir revisão do NIR.
+
+#### Scenario: Declaração e detecção coincidem
+- **GIVEN** um caso com `art_perif` declarado e detectado na extração
+- **WHEN** a reconciliação executa
+- **THEN** a row do procedimento fica `detected` e o pipeline prossegue sem retenção
+
+#### Scenario: Divergência retém o caso para o NIR
+- **GIVEN** um caso com `art_perif` declarado e `nefrostomia` detectado (não declarado), sem confirmação válida
+- **WHEN** a reconciliação executa
+- **THEN** o caso permanece em `LLM_EXTRACTING` com flag de revisão e motivo de divergência na trilha, sem avançar
+
+#### Scenario: Liberação da divergência avança com declarado
+- **GIVEN** caso histórico sem o novo contrato e retido por divergência
+- **WHEN** o NIR libera pelo contrato anterior
+- **THEN** o caso avança para a sumarização com evento de bypass, mantendo o conjunto declarado, sem registrar confirmação humana nova
+
+#### Scenario: Mesma detecção divergente não repete a revisão após confirmação
+- **GIVEN** caso novo em que o NIR confirmou A e a fonte/revisão não mudaram
+- **WHEN** a nova extração volta a detectar B ou nenhum procedimento
+- **THEN** A dirige a análise, a diferença automática permanece auditada e nenhuma nova retenção é criada apenas por essa divergência
+
+#### Scenario: Confirmação inválida não dispensa o gate
+- **GIVEN** confirmação cuja revisão ou declaração não corresponde mais ao caso, mantendo fonte, texto anonimizado e mapa íntegros
+- **WHEN** o pipeline reconcilia
+- **THEN** a confirmação é invalidada de forma auditável e, havendo divergência, a revisão NIR volta a ser exigida em vez de aplicar autoridade antiga; sem divergência, a análise automática pode prosseguir
+
+### Requirement: Resolução por grupo na entrada de grupos com gate
+
+Casos com `declared_group` SHALL ter a detecção separada em exames catalogados dentro do grupo, catalogados fora e `nao_catalogado`. Em grupos que não sejam o catch-all, o pipeline SHALL recomendar quando toda a detecção está dentro do grupo e reter em `LLM_EXTRACTING` com `procedure_divergence` diante de detecção fora do grupo (incluído `nao_catalogado`), detecção mista ou nenhuma detecção.
+
+#### Scenario: Múltiplos procedimentos dentro do grupo passam sem divergência
+
+- **GIVEN** um caso declarado como `cardiologia` com `cat_cardiaco` e `angio_coronariana` detectados
+- **WHEN** a reconciliação executa
+- **THEN** ambos os procedimentos são gravados como efetivos e o pipeline avança sem retenção
+
+#### Scenario: Procedimento fora do grupo ou detecção vazia retém o caso
+
+- **GIVEN** um caso declarado como `cardiologia` em que o LLM1 detecta `nefrostomia` ou lista vazia
+- **WHEN** a reconciliação executa sem confirmação humana vigente
+- **THEN** o caso permanece retido em `LLM_EXTRACTING` com `procedure_divergence`
+
+#### Scenario: Detecção mista na entrada de grupo não catch-all retém o caso
+- **GIVEN** um caso declarado como `neurointervencao` em que o LLM1 detecta `art_cerebral` (do grupo) e `cat_cardiaco` (de outro grupo)
+- **WHEN** a reconciliação executa sem confirmação humana vigente
+- **THEN** o caso permanece retido em `LLM_EXTRACTING` com `procedure_divergence`, sem recomendar a parte dentro do grupo antes da revisão do NIR
+
+#### Scenario: Não catalogado em grupo não catch-all retém o caso
+- **GIVEN** um caso declarado como `neurointervencao` em que o LLM1 detecta apenas `nao_catalogado` com nome extraído
+- **WHEN** a reconciliação executa sem confirmação humana vigente
+- **THEN** o caso permanece retido em `LLM_EXTRACTING` com `procedure_divergence` para o NIR decidir o grupo
+
+### Requirement: Resolução por grupo na entrada de Radiointervenção (catch-all)
+
+Em `radiointervencao`, o pipeline SHALL recomendar os exames catalogados do grupo (incluindo `nao_catalogado` como linha «Sem recomendação» com o nome extraído quando detectado em conjunto) e ignorar exames catalogados de fora, abrir «Sem recomendação» quando só há `nao_catalogado` ou nenhuma detecção, e reter com `procedure_divergence` apenas quando não há exame do grupo e há exame cadastrado de fora.
+
+#### Scenario: Radiointervenção com exame do grupo recomenda e ignora o resto
+- **GIVEN** um caso declarado como `radiointervencao` em que o LLM1 detecta `dren_biliar` e `cat_cardiaco`
+- **WHEN** a reconciliação executa sem confirmação humana
+- **THEN** `dren_biliar` é gravado como efetivo e recomendado, `cat_cardiaco` fica apenas como row detectada e não declarada, e o caso avança sem retenção
+
+#### Scenario: Radiointervenção com exame do grupo e não catalogado mantém ambos
+- **GIVEN** um caso declarado como `radiointervencao` em que o LLM1 detecta `dren_biliar`, `nao_catalogado` (com nome extraído) e `cat_cardiaco`
+- **WHEN** a reconciliação executa sem confirmação humana
+- **THEN** `dren_biliar` é recomendado, `nao_catalogado` é materializado como linha «Sem recomendação» usando o nome extraído (sem concatenar com `dren_biliar`), `cat_cardiaco` fica apenas como row detectada e não declarada, e o caso avança sem retenção
+
+#### Scenario: Radiointervenção com apenas não catalogado processa sem recomendação
+- **GIVEN** um caso declarado como `radiointervencao` em que o LLM1 detecta apenas `nao_catalogado` com nome extraído
+- **WHEN** a reconciliação executa
+- **THEN** o caso avança sem retenção com uma linha «Sem recomendação» cujo rótulo é o nome extraído
+
+#### Scenario: Radiointervenção sem detecção processa sem recomendação
+- **GIVEN** um caso declarado como `radiointervencao` em que o LLM1 não detecta nenhum procedimento
+- **WHEN** a reconciliação executa
+- **THEN** o caso avança sem retenção com uma linha «Sem recomendação» cujo rótulo é o rótulo do grupo
+
+#### Scenario: Radiointervenção com exame cadastrado de fora retém o caso
+- **GIVEN** um caso declarado como `radiointervencao` sem exame catalogado do grupo detectado, em que o LLM1 detecta `cat_cardiaco`, sozinho ou acompanhado de `nao_catalogado`
+- **WHEN** a reconciliação executa sem confirmação humana vigente
+- **THEN** o caso permanece retido em `LLM_EXTRACTING` com `procedure_divergence` para o NIR decidir o grupo
+
+### Requirement: Resolução por grupo após confirmação do NIR
+
+Após confirmação humana de grupo, a decisão do NIR SHALL ser final: o pipeline SHALL recomendar apenas os exames dentro do grupo confirmado (incluindo `nao_catalogado` com o nome extraído no caso de `radiointervencao` quando houver exame catalogado do grupo) e ignorar o resto, ou abrir «Sem recomendação» nesse grupo quando nada dentro for detectado. Nenhuma nova retenção ou rodada SHALL surgir da divergência, e `declared_group` SHALL mudar apenas pela confirmação do NIR, nunca pelo pipeline.
+
+#### Scenario: Confirmação mantida sem detecção no grupo abre Sem recomendação no grupo confirmado
+- **GIVEN** caso reprocessado após confirmação NIR de `neurointervencao` em que o LLM1 detecta lista vazia, `nao_catalogado` ou procedimento de outro grupo
+- **WHEN** a reconciliação pós-confirmação executa
+- **THEN** o caso permanece em `neurointervencao`, abre uma linha «Sem recomendação» (rótulo = nomes detectados, senão o rótulo do grupo) e avança para sumarização sem nova retenção
+
+#### Scenario: Confirmação com detecção dentro e fora recomenda só o que está dentro
+- **GIVEN** caso reprocessado após confirmação NIR de `cardiologia` em que o LLM1 detecta `cat_cardiaco` e `art_perif`
+- **WHEN** a reconciliação pós-confirmação executa
+- **THEN** `cat_cardiaco` é o único procedimento efetivo recomendado e `art_perif` fica como row detectada e não declarada, sem retenção
+
+#### Scenario: Detecção de outro grupo após a confirmação não gera nova rodada
+- **GIVEN** NIR confirmou o grupo G e a nova extração detecta dois exames catalogados de um mesmo outro grupo
+- **WHEN** a reconciliação pós-confirmação executa
+- **THEN** o caso abre «Sem recomendação» em G e nenhuma nova revisão do NIR é exigida
+
+#### Scenario: Troca para o grupo da detecção recomenda normalmente
+- **GIVEN** caso declarado em `neurointervencao` com `cat_cardiaco` detectado, que o NIR troca para `cardiologia`
+- **WHEN** a nova extração detecta `cat_cardiaco`
+- **THEN** a recomendação de `cat_cardiaco` é produzida normalmente em `cardiologia`, sem «Sem recomendação»
+
+#### Scenario: Confirmação de grupo inválida devolve ao gate
+- **GIVEN** confirmação de grupo cuja revisão ou declaração não corresponde mais ao caso, com integridade preservada
+- **WHEN** o pipeline reconcilia e encontra divergência
+- **THEN** a confirmação é invalidada de forma auditada e a revisão do NIR volta a ser exigida, sem aplicar autoridade antiga
+
+#### Scenario: O pipeline nunca reatribui o grupo do caso
+- **GIVEN** qualquer desfecho automático ou pós-confirmação, inclusive «Sem recomendação»
+- **WHEN** o processamento do caso é concluído
+- **THEN** `declared_group` é o grupo informado ou confirmado pelo NIR, sem escrita do pipeline nesse campo
+
+### Requirement: Desfecho Sem recomendação dentro do grupo
+
+Quando o desfecho do caso for «Sem recomendação» em um grupo, o pipeline SHALL criar uma única linha efetiva não catalogada, com rótulo derivado da detecção (nomes dos exames detectados; sem detecção, o rótulo do grupo), registrar evento de trilha com o gatilho (entrada em Radiointervenção ou confirmação sem exame no grupo) e as detecções, e preservar as detecções fora do grupo como rows detectadas e não declaradas. A linha SHALL gerar `sem_recomendacao` na policy e no LLM2.
+
+#### Scenario: Rótulo com detecção fora do grupo
+- **GIVEN** confirmação NIR de `neurointervencao` e nova extração detectando apenas `cat_cardiaco`
+- **WHEN** a linha «Sem recomendação» é materializada
+- **THEN** seu rótulo é "Cateterismo cardíaco" e a row de `cat_cardiaco` permanece detectada e não declarada
+
+#### Scenario: Rótulo com múltiplas detecções
+- **GIVEN** confirmação NIR de `neurointervencao` e nova extração detectando `cat_cardiaco` e `angio_coronariana`
+- **WHEN** a linha «Sem recomendação» é materializada
+- **THEN** seu rótulo lista os dois nomes na ordem do catálogo, unidos por " + ", sem exceder o limite do campo
+
+#### Scenario: Rótulo sem detecção
+- **GIVEN** confirmação NIR de `neurointervencao` e nova extração sem nenhum procedimento detectado
+- **WHEN** a linha «Sem recomendação» é materializada
+- **THEN** seu rótulo é "Neurointervenção"
+
+#### Scenario: Trilha registra o gatilho
+- **GIVEN** caso cujo desfecho foi «Sem recomendação», por entrada em Radiointervenção ou por confirmação em outro grupo
+- **WHEN** o supervisor consulta a trilha
+- **THEN** encontra o evento dedicado com o grupo, o gatilho e os tipos detectados, sem conteúdo clínico bruto nem justificativa do NIR
+
+#### Scenario: Rows fora do grupo não viram decisão
+- **GIVEN** caso com linha «Sem recomendação» e rows detectadas fora do grupo
+- **WHEN** o médico abre a página de decisão
+- **THEN** só a linha «Sem recomendação» é decidível; as rows extras não geram campos de decisão

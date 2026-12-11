@@ -4,6 +4,68 @@ Formato: versões com resumo por change (Keep a Changelog adaptado ao workflow
 OpenSpec — cada change tem proposal/design/slices/specs arquivados em
 `openspec/changes/archive/`).
 
+## [0.1.34] — 2026-12-11
+
+**«Sem recomendação» dentro do grupo confirmado e guarda de completude
+corrigida (correção do incidente de produção de 2026-12-10)** — 2
+changes (`guarda-completude-sem-recomendacao`, 1 slice TDD;
+`sem-recomendacao-por-grupo`, 5 slices TDD + gate). Suíte 2985 →
+**3042** (+57 testes). **SEM migrations, SEM seeds** (deploy direto de
+imagem: `pull` + `--profile workers up -d`, sem o passo `migrate`).
+Specs promovidas em 5 capacidades (`llm-pipeline` — 1 requisito REMOVED,
+substituído por fluxo legado + entrada + pós-confirmação —, `intake-nir`,
+`doctor-decision`, `case-management`, `scheduling`).
+
+- **Guarda de completude (bugfix)**: `is_processing_complete` aceita
+  `sem_recomendacao` em recommendation/sugestão/agregado, com coerência
+  policy × sugestão (a sugestão só é `sem_recomendacao` quando a policy do
+  procedimento também é) e regra do agregado (recusa > sem recomendação >
+  aceitar). Antes, **todo caso novo com `nao_catalogado`** no conjunto
+  efetivo caía em `FAILED` (`procedure_review_incomplete`) logo depois do
+  resumo — pela via automática (Radiointervenção) e pelo fallback
+  pós-confirmação.
+- **Resolução por grupo (mudança de comportamento do pipeline)**:
+  `resolve_group_detection` (função pura) substitui o fallback catch-all —
+  **o pipeline nunca mais reescreve `Case.declared_group`**;
+  Radiointervenção é escolha exclusiva do NIR. Na entrada: grupo não
+  catch-all retém diante de detecção fora do grupo, mista ou vazia;
+  `radiointervencao` recomenda os exames do grupo ignorando o resto, abre
+  «Sem recomendação» quando só há `nao_catalogado` ou nada, e retém apenas
+  quando há exame cadastrado de outro grupo e nenhum do grupo. Após a
+  confirmação do NIR (decisão final): recomenda só o que está dentro do
+  grupo confirmado e ignora o resto; sem exame do grupo, abre **linha
+  única «Sem recomendação — <rótulo>»** (rótulo = nomes detectados; sem
+  detecção, o rótulo do grupo), sem nova retenção nem nova rodada.
+- **Fila médica pelo grupo**: a linha «Sem recomendação» de um caso com
+  grupo vai para as especialidades dos exames catalogados do grupo (no
+  catch-all, também as de `nao_catalogado`), nunca "sempre radio";
+  `DoctorAccess.access_q`/`allows_case` são o predicado único da fila,
+  dos contadores, de «Decididos Hoje», do detalhe e do POST de decisão.
+- **LLM2**: o contexto técnico da confirmação de grupo nomeia o grupo (não
+  `nao_catalogado`); sugestão `sem_recomendacao` do LLM para procedimento
+  cuja policy não a emitiu é rejeitada (retry corretivo → `llm2_schema`).
+- **Trilha / superfícies**: novo evento `CASE_PROCEDURE_SEM_RECOMENDACAO`
+  (gatilho: entrada em Radiointervenção ou confirmação sem exame do grupo);
+  `CASE_PROCEDURE_REVIEW_APPLIED` com `outcome` e `ignored_procedures`
+  (leitura histórica do fallback antigo preservada); aviso médico declara o
+  desfecho e o que foi ignorado; NIR, médico e agendador exibem
+  «Sem recomendação — <rótulo>» (`display_procedure_label`); card de
+  revisão explica o desfecho de cada escolha; manual atualizado.
+- **Reapresentação / prior-case**: linhas «Sem recomendação» (row
+  `nao_catalogado`) ficam fora do casamento automático e do caso anterior
+  (comportamento fixado por testes).
+- **Operação (runbook)**: deploy direto — `pull` + `--profile workers
+  up -d` (sem `migrate`, sem `seed_prompts`). Smoke: caso em
+  `radiointervencao` sem detecção chega a `AWAITING_DOCTOR` com «Sem
+  recomendação» na fila de radiologia, sem rodada do NIR. Caso `FAILED` de
+  2026-12-10 (`procedure_review_incomplete`): encerramento administrativo
+  pelo supervisor + reenvio corrigido pelo NIR após o deploy — o caso novo
+  segue as regras novas (fica no grupo informado).
+- **Rollback (runbook §4)**: imagem N-1 (v0.1.33), sem schema envolvido.
+  A v0.1.33 **não decide** casos «Sem recomendação» (guarda antiga:
+  «processamento inconsistente») e os roteia para radio — em rollback,
+  esses casos aguardam o retorno à v0.1.34; nenhum dado é corrompido.
+
 ## [0.1.33] — 2026-12-08
 
 **Entrada NIR em 7 grupos SUREM, `nao_catalogado` com `sem_recomendacao`

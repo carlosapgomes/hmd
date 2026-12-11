@@ -76,10 +76,11 @@ from apps.llm.services import build_case_prompts, prompt_usage
 from apps.pipeline.json_parser import LlmJsonParseError, decode_llm_json_object
 from apps.pipeline.llm import LlmClient, LlmPipelineError, get_llm_client
 from apps.pipeline.procedure_reconciliation import (
-    GroupReconciliationResult,
+    GroupResolution,
     ReconciliationResult,
-    reconcile_group_with_detected,
+    _ordered_detectable,
     reconcile_procedures,
+    resolve_group_detection,
 )
 from apps.pipeline.ptbr_language_guard import collect_forbidden_terms
 from apps.pipeline.schemas import build_llm1_schema, normalize_schema_for_response_format
@@ -127,7 +128,7 @@ class Llm1ExtractionResult:
 
     declared_types: tuple[str, ...]
     detected_types: tuple[str, ...]
-    reconciliation: ReconciliationResult | GroupReconciliationResult
+    reconciliation: ReconciliationResult | GroupResolution
     retry_used: bool = False
     human_confirmation: bool = False
     declared_group: str = ""
@@ -136,6 +137,8 @@ class Llm1ExtractionResult:
     def has_divergence(self) -> bool:
         if self.human_confirmation:
             return False
+        if isinstance(self.reconciliation, GroupResolution):
+            return self.reconciliation.action == "retain"
         return self.reconciliation.has_divergence
 
 
@@ -465,7 +468,16 @@ def _record_applied(
 # ── Serviço ────────────────────────────────────────────────────────────────
 
 
-_CATCH_ALL_GROUP = "radiointervencao"
+def _group_classification(
+    resolution: GroupResolution,
+    detected_types: tuple[str, ...],
+) -> dict[str, str]:
+    """Mapa ``tipo → classe`` sobre os detectados, ordem canônica."""
+    in_group_set = set(resolution.in_group)
+    return {
+        procedure_type: ("match" if procedure_type in in_group_set else "missing_declaration")
+        for procedure_type in detected_types
+    }
 
 
 def _extract_pedido_detection(artifact: dict[str, Any]) -> tuple[list[str], str]:
@@ -521,7 +533,7 @@ def _materialize_group_procedures(
             row.declared_by_nir = is_effective
             row.detection_status = detection
             update_fields = ["declared_by_nir", "detection_status"]
-            if procedure_type == UNCATALOGED_PROCEDURE_TYPE and row_label:
+            if procedure_type == UNCATALOGED_PROCEDURE_TYPE:
                 row.custom_label = row_label
                 update_fields.append("custom_label")
             row.save(update_fields=update_fields)
@@ -621,11 +633,16 @@ def run_llm1_extraction(
         pending_failure: str | None = None
         obsolete_execution = False
         detected_raw, custom_label = _extract_pedido_detection(artifact)
-        reconciliation: ReconciliationResult | GroupReconciliationResult
+        reconciliation: ReconciliationResult | GroupResolution
+        confirmed = bool(human_confirmation and confirmation_event is not None)
         if is_grouped:
-            group_reconciliation = reconcile_group_with_detected(declared_group, detected_raw)
-            reconciliation = group_reconciliation
-            detected_types = group_reconciliation.detected
+            detected_types = _ordered_detectable(detected_raw)
+            reconciliation = resolve_group_detection(
+                declared_group,
+                detected_raw,
+                confirmed=confirmed,
+                uncataloged_name=custom_label,
+            )
         else:
             legacy_reconciliation = _reconcile_artifact(declared_types, artifact)
             reconciliation = legacy_reconciliation
@@ -714,72 +731,87 @@ def run_llm1_extraction(
                     role=role,
                 )
                 if is_grouped:
-                    assert isinstance(reconciliation, GroupReconciliationResult)
-                    if human_confirmation and confirmation_event is not None:
-                        compatible = reconciliation.in_group
-                        if compatible:
-                            _materialize_group_procedures(
-                                current,
-                                effective_types=compatible,
-                                detected_types=reconciliation.detected,
-                                custom_label=custom_label,
-                                user=user,
-                                role=role,
-                            )
-                            _record_applied(
-                                current,
-                                confirmation_event=confirmation_event,
-                                automatic=reconciliation.detected,
-                                effective=compatible,
-                                user=user,
-                                role=role,
-                                extra_payload={"confirmed_group": declared_group},
-                            )
-                        else:
-                            # Fallback catch-all (R3/D6): resolve como nao_catalogado
-                            # sob radiointervencao e avança sem nova retenção.
-                            confirmed_group_obj = get_procedure_group(declared_group)
-                            fallback_label = custom_label or confirmed_group_obj.label
-                            current.declared_group = _CATCH_ALL_GROUP
-                            current.save(update_fields=["declared_group"])
-                            _materialize_group_procedures(
-                                current,
-                                effective_types=(UNCATALOGED_PROCEDURE_TYPE,),
-                                detected_types=reconciliation.detected,
-                                custom_label=fallback_label,
-                                user=user,
-                                role=role,
-                            )
-                            _record_applied(
-                                current,
-                                confirmation_event=confirmation_event,
-                                automatic=reconciliation.detected,
-                                effective=(UNCATALOGED_PROCEDURE_TYPE,),
-                                user=user,
-                                role=role,
-                                extra_payload={
-                                    "confirmed_group": declared_group,
-                                    "resolved_group": _CATCH_ALL_GROUP,
-                                    "fallback_catch_all": True,
-                                },
-                            )
-                            declared_group = _CATCH_ALL_GROUP
-                    elif not reconciliation.has_divergence:
+                    confirmed_now = bool(human_confirmation and confirmation_event is not None)
+                    if confirmed_now != confirmed:
+                        reconciliation = resolve_group_detection(
+                            declared_group,
+                            detected_raw,
+                            confirmed=confirmed_now,
+                            uncataloged_name=custom_label,
+                        )
+                    assert isinstance(reconciliation, GroupResolution)
+                    if reconciliation.action == "recommend":
                         _materialize_group_procedures(
                             current,
-                            effective_types=reconciliation.detected,
-                            detected_types=reconciliation.detected,
-                            custom_label=custom_label,
+                            effective_types=reconciliation.effective,
+                            detected_types=detected_types,
+                            custom_label=reconciliation.custom_label,
                             user=user,
                             role=role,
                         )
+                        if confirmed_now and confirmation_event is not None:
+                            _record_applied(
+                                current,
+                                confirmation_event=confirmation_event,
+                                automatic=detected_types,
+                                effective=reconciliation.effective,
+                                user=user,
+                                role=role,
+                                extra_payload={
+                                    "outcome": "recommend",
+                                    "confirmed_group": declared_group,
+                                    "ignored_procedures": list(reconciliation.ignored),
+                                },
+                            )
+                    elif reconciliation.action == "sem_recomendacao":
+                        _materialize_group_procedures(
+                            current,
+                            effective_types=reconciliation.effective,
+                            detected_types=detected_types,
+                            custom_label=reconciliation.custom_label,
+                            user=user,
+                            role=role,
+                        )
+                        trigger = (
+                            "confirmed"
+                            if (confirmed_now and confirmation_event is not None)
+                            else "entry_catch_all"
+                        )
+                        sem_payload: dict[str, object] = {
+                            "declared_group": declared_group,
+                            "trigger": trigger,
+                            "detected": list(detected_types),
+                        }
+                        if confirmed_now and confirmation_event is not None:
+                            sem_payload["confirmation_event_id"] = confirmation_event.pk
+                        _record_event(
+                            current,
+                            event_type=CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO,
+                            payload=sem_payload,
+                            user=user,
+                            role=role,
+                        )
+                        if confirmed_now and confirmation_event is not None:
+                            _record_applied(
+                                current,
+                                confirmation_event=confirmation_event,
+                                automatic=detected_types,
+                                effective=reconciliation.effective,
+                                user=user,
+                                role=role,
+                                extra_payload={
+                                    "outcome": "sem_recomendacao",
+                                    "confirmed_group": declared_group,
+                                    "ignored_procedures": list(reconciliation.ignored),
+                                },
+                            )
                     else:
-                        if reconciliation.detected:
+                        if detected_types:
                             _materialize_group_procedures(
                                 current,
                                 effective_types=(),
-                                detected_types=reconciliation.detected,
-                                custom_label=custom_label,
+                                detected_types=detected_types,
+                                custom_label=reconciliation.custom_label,
                                 user=user,
                                 role=role,
                             )
@@ -788,13 +820,14 @@ def run_llm1_extraction(
                         current.save(
                             update_fields=["manual_review_required", "manual_review_reason"]
                         )
+                        classification = _group_classification(reconciliation, detected_types)
                         already_recorded = marked and _review_already_recorded(
-                            current, reconciliation.classification(), pre_digests
+                            current, classification, pre_digests
                         )
                         if not already_recorded:
                             divergence_payload: dict[str, object] = {
                                 "declared_group": declared_group,
-                                "classification": reconciliation.classification(),
+                                "classification": classification,
                             }
                             if marked and pre_digests is not None:
                                 divergence_payload["source_fingerprint"] = pre_digests[

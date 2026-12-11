@@ -693,3 +693,165 @@ def test_llm2_schema_accepts_sem_recomendacao() -> None:
         evidence_spans=[],
     )
     assert item.suggestion == "sem_recomendacao"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("declared_group", "effective", "expect_absent_hint"),
+    [
+        ("cardiologia", ("cat_cardiaco",), False),
+        ("cardiologia", ("cat_cardiaco", "angio_coronariana"), False),
+        ("neurointervencao", ("nao_catalogado",), True),
+    ],
+)
+def test_review_context_grouped_confirmation(
+    owner_user: User,
+    declared_group: str,
+    effective: tuple[str, ...],
+    expect_absent_hint: bool,
+) -> None:
+    """Slice 002 (R2): _review_context para confirmação de grupo (1, múltiplos e sem_recomendacao)."""
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    from apps.cases.events import CaseEventType
+    from apps.cases.models import ActorType, CaseDocument, CaseEvent
+    from apps.cases.procedure_catalog import get_procedure_group
+    from apps.cases.procedure_review import (
+        PROCEDURE_REVIEW_VERSION,
+        anonymized_text_digest_for_case,
+        pseudonym_map_digest_for_case,
+        source_fingerprint_for_case,
+    )
+    from apps.pipeline.llm2_service import _review_context
+
+    nir_user = User.objects.create_user(
+        username=f"nir-ctx-{len(effective)}-{declared_group}", password="x"
+    )
+    case = Case.objects.create(
+        created_by=owner_user,
+        declared_group=declared_group,
+        anonymized_text=_ANONYMIZED_TEXT,
+        pseudonym_map=_PSEUDONYMS,
+    )
+    with override_settings(
+        STORAGES={"default": {"BACKEND": "django.core.files.storage.InMemoryStorage"}}
+    ):
+        doc = CaseDocument(
+            case=case,
+            position=1,
+            original_filename="pedido.pdf",
+            content_type="application/pdf",
+            size_bytes=10,
+            uploaded_by=owner_user,
+        )
+        doc.file.save("pedido.pdf", SimpleUploadedFile("pedido.pdf", b"%PDF-1.4 test"), save=False)
+        doc.save()
+        for p in effective:
+            CaseProcedure.objects.create(case=case, procedure_type=p, declared_by_nir=True)
+
+        review = CaseEvent.objects.create(
+            case=case,
+            event_type=CaseEventType.CASE_GATE_PROCEDURE_DIVERGENCE,
+            actor_type=ActorType.SYSTEM,
+            actor=None,
+            actor_role="system",
+            payload={
+                "declared_group": declared_group,
+                "classification": {"cat_cardiaco": "missing_declaration"},
+                "source_fingerprint": source_fingerprint_for_case(case),
+                "anonymized_text_digest": anonymized_text_digest_for_case(case),
+                "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+            },
+        )
+        CaseEvent.objects.create(
+            case=case,
+            event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
+            actor_type=ActorType.USER,
+            actor=nir_user,
+            actor_role="nir",
+            payload={
+                "version": PROCEDURE_REVIEW_VERSION,
+                "review_event_id": review.pk,
+                "previous_declared_group": declared_group,
+                "confirmed_group": declared_group,
+                "selection_changed": False,
+                "justification": "SEGREDO JUSTIFICATIVA NIR",
+                "source_fingerprint": source_fingerprint_for_case(case),
+                "anonymized_text_digest": anonymized_text_digest_for_case(case),
+                "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+            },
+        )
+
+        ctx = _review_context(case)
+    assert ctx is not None
+    group_label = get_procedure_group(declared_group).label
+    assert group_label in ctx
+    assert declared_group in ctx
+    assert "SEGREDO JUSTIFICATIVA NIR" not in ctx
+    assert nir_user.username not in ctx
+    assert "nao_catalogado" not in ctx
+    if expect_absent_hint:
+        assert "sem exame" in ctx.lower()
+
+
+@pytest.mark.django_db
+def test_llm2_rejects_sem_recomendacao_when_policy_is_not_sem_recomendacao(
+    owner_user: User,
+) -> None:
+    """Slice 002 (R2): sugestão sem_recomendacao para tipo com policy != sem_recomendacao -> llm2_schema."""
+    case = _make_llm_summarizing_case(owner=owner_user)
+    bad_payload = json.dumps(
+        {
+            "summary_text": "Paciente <PESSOA_1> em avaliação.",
+            "procedures": [
+                {
+                    "procedure_type": "art_perif",
+                    "suggestion": "sem_recomendacao",
+                    "motivos": [],
+                    "evidence_spans": [],
+                },
+                {
+                    "procedure_type": "filtro_cava",
+                    "suggestion": "aceitar",
+                    "motivos": ["Criterios ok."],
+                    "evidence_spans": [],
+                },
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            model: str,
+            messages: Sequence[dict[str, str]],
+            *,
+            json_schema: dict[str, Any] | None = None,
+        ) -> str:
+            self.calls += 1
+            return bad_payload
+
+    fake = _FakeClient()
+    with override_settings(LLM_CLIENT_FACTORY=lambda: fake):
+        with pytest.raises(LlmPipelineError) as exc_info:
+            run_llm2_summarization(case)
+    assert exc_info.value.reason == "llm2_schema"
+    assert fake.calls == 2  # chamada inicial + 1 retry corretivo
+
+
+@pytest.mark.django_db
+def test_aggregate_refuses_even_with_empty_motivos() -> None:
+    """Slice 002 (R2): _aggregate decide recusar por any_refused mesmo com motivos=[]."""
+    from apps.pipeline.llm2_service import _aggregate
+
+    agg = _aggregate(
+        {
+            "cat_cardiaco": {"suggestion": "recusar", "motivos": []},
+            "angio_coronariana": {"suggestion": "aceitar", "motivos": ["Tudo ok"]},
+        }
+    )
+    assert agg == {"suggestion": "recusar", "motivos": []}

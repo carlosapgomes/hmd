@@ -618,3 +618,291 @@ def test_orchestrator_marked_case_nao_catalogado_reaches_awaiting_doctor(
     assert CaseEventType.CASE_LLM2_COMPLETED.value in events
     assert CaseEventType.CASE_STATUS_AWAITING_DOCTOR.value in events
     assert CaseEventType.CASE_STATUS_FAILED.value not in events
+
+
+def _make_grouped_extracting_case(
+    *,
+    owner: User,
+    declared_group: str,
+) -> Case:
+    from django.core.files.base import ContentFile
+
+    from apps.cases.models import ActorType, CaseDocument, CaseEvent
+    from apps.cases.procedure_review import PROCEDURE_REVIEW_VERSION
+
+    case = Case.objects.create(
+        created_by=owner,
+        declared_group=declared_group,
+        extracted_text="Texto extraido do relatorio sintetico.",
+        anonymized_text=_ANONYMIZED_TEXT,
+        pseudonym_map=dict(_PSEUDONYMS),
+    )
+    document = CaseDocument(
+        case=case,
+        position=1,
+        original_filename="relatorio.pdf",
+        content_type="application/pdf",
+        size_bytes=20,
+        uploaded_by=owner,
+    )
+    document.file.save("relatorio.pdf", ContentFile(b"%PDF-1.4 relatorio"), save=False)
+    document.save()
+    case.start_pdf_extraction(user=None, role=SYSTEM_ROLE)
+    case.complete_pdf_extraction(user=None, role=SYSTEM_ROLE)
+    case.complete_anonymization(user=None, role=SYSTEM_ROLE)
+    CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_ENABLED,
+        actor_type=ActorType.SYSTEM,
+        actor=None,
+        actor_role=SYSTEM_ROLE,
+        payload={"version": PROCEDURE_REVIEW_VERSION},
+    )
+    return case
+
+
+@pytest.mark.django_db
+def test_orchestrator_grouped_post_confirmation_sem_recomendacao(owner_user: User) -> None:
+    """Slice 002 (R1/R2): confirmação mantida sem exame do grupo -> Sem recomendação em AWAITING_DOCTOR."""
+    from apps.cases.models import ActorType, CaseEvent, CaseProcedure, DetectionStatus
+    from apps.cases.procedure_review import (
+        PROCEDURE_REVIEW_VERSION,
+        anonymized_text_digest_for_case,
+        pseudonym_map_digest_for_case,
+        source_fingerprint_for_case,
+    )
+
+    nir_user = User.objects.create_user(username="nir-orch-sem", password="x")
+    with override_settings(STORAGES=_MEMORY_STORAGES):
+        case = _make_grouped_extracting_case(owner=owner_user, declared_group="neurointervencao")
+        review = CaseEvent.objects.create(
+            case=case,
+            event_type=CaseEventType.CASE_GATE_PROCEDURE_DIVERGENCE,
+            actor_type=ActorType.SYSTEM,
+            actor=None,
+            actor_role=SYSTEM_ROLE,
+            payload={
+                "declared_group": "neurointervencao",
+                "classification": {"nao_catalogado": "missing_declaration"},
+                "source_fingerprint": source_fingerprint_for_case(case),
+                "anonymized_text_digest": anonymized_text_digest_for_case(case),
+                "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+            },
+        )
+        conf = CaseEvent.objects.create(
+            case=case,
+            event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
+            actor_type=ActorType.USER,
+            actor=nir_user,
+            actor_role="nir",
+            payload={
+                "version": PROCEDURE_REVIEW_VERSION,
+                "review_event_id": review.pk,
+                "previous_declared_group": "neurointervencao",
+                "confirmed_group": "neurointervencao",
+                "selection_changed": False,
+                "justification": "Mantido grupo neurológico.",
+                "source_fingerprint": source_fingerprint_for_case(case),
+                "anonymized_text_digest": anonymized_text_digest_for_case(case),
+                "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+            },
+        )
+        artifact = _artifact(["nao_catalogado"])
+        pedido = artifact["pedido"]
+        assert isinstance(pedido, dict)
+        pedido["procedimento_nao_catalogado_nome"] = "Embolização de MAV"
+        fake = ScriptedLlmClient(
+            [
+                json.dumps(artifact),
+                json.dumps(_llm2_response(["nao_catalogado"], suggestion="sem_recomendacao")),
+            ]
+        )
+        _run(case, fake)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert case.declared_group == "neurointervencao"
+    row = CaseProcedure.objects.get(
+        case=case, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+    assert row.custom_label == "Embolização de MAV"
+    assert row.detection_status == DetectionStatus.DETECTED
+    assert case.suggested_action["aggregate"]["suggestion"] == "sem_recomendacao"
+
+    sem_event = CaseEvent.objects.get(
+        case=case, event_type=CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO
+    )
+    assert sem_event.payload == {
+        "declared_group": "neurointervencao",
+        "trigger": "confirmed",
+        "detected": ["nao_catalogado"],
+        "confirmation_event_id": conf.pk,
+    }
+    applied = CaseEvent.objects.get(
+        case=case, event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED
+    )
+    assert applied.payload["outcome"] == "sem_recomendacao"
+    assert applied.payload["confirmed_group"] == "neurointervencao"
+    assert applied.payload["effective_procedures"] == ["nao_catalogado"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("detected", "uncataloged_name", "expected_status", "expected_effective", "expected_label"),
+    [
+        (["dren_biliar", "cat_cardiaco"], "", CaseStatus.AWAITING_DOCTOR, ("dren_biliar",), ""),
+        (
+            ["dren_biliar", "nao_catalogado", "cat_cardiaco"],
+            "Biópsia renal",
+            CaseStatus.AWAITING_DOCTOR,
+            ("dren_biliar", "nao_catalogado"),
+            "Biópsia renal",
+        ),
+        (
+            ["nao_catalogado"],
+            "Biópsia hepática",
+            CaseStatus.AWAITING_DOCTOR,
+            ("nao_catalogado",),
+            "Biópsia hepática",
+        ),
+        (
+            [],
+            "",
+            CaseStatus.AWAITING_DOCTOR,
+            ("nao_catalogado",),
+            "Radiointervenção",
+        ),
+        (["cat_cardiaco"], "", CaseStatus.LLM_EXTRACTING, (), ""),
+    ],
+)
+def test_orchestrator_radiointervencao_entry_journeys(
+    owner_user: User,
+    detected: list[str],
+    uncataloged_name: str,
+    expected_status: CaseStatus,
+    expected_effective: tuple[str, ...],
+    expected_label: str,
+) -> None:
+    """Slice 002 (R1): entradas de radiointervencao seguem a tabela D1 e nunca mudam declared_group."""
+    from apps.cases.models import CaseEvent, CaseProcedure
+
+    with override_settings(STORAGES=_MEMORY_STORAGES):
+        case = _make_grouped_extracting_case(owner=owner_user, declared_group="radiointervencao")
+        artifact = _artifact(detected)
+        if uncataloged_name:
+            pedido = artifact["pedido"]
+            assert isinstance(pedido, dict)
+            pedido["procedimento_nao_catalogado_nome"] = uncataloged_name
+        responses = [json.dumps(artifact)]
+        if expected_status == CaseStatus.AWAITING_DOCTOR:
+            llm2_items = [
+                {
+                    "procedure_type": p,
+                    "suggestion": "sem_recomendacao" if p == "nao_catalogado" else "aceitar",
+                    "motivos": ["Criterio ok."] if p != "nao_catalogado" else [],
+                    "evidence_spans": [],
+                }
+                for p in expected_effective
+            ]
+            responses.append(
+                json.dumps(
+                    {
+                        "summary_text": "Sumario clinico para <PESSOA_1>.",
+                        "procedures": llm2_items,
+                    }
+                )
+            )
+        fake = ScriptedLlmClient(responses)
+        _run(case, fake)
+
+    case.refresh_from_db()
+    assert case.status == expected_status
+    assert case.declared_group == "radiointervencao"
+    if expected_status == CaseStatus.LLM_EXTRACTING:
+        assert case.manual_review_required is True
+        assert case.manual_review_reason == "procedure_divergence"
+    else:
+        assert case.manual_review_required is False
+        declared_rows = tuple(
+            CaseProcedure.objects.filter(case=case, declared_by_nir=True)
+            .order_by("procedure_type")
+            .values_list("procedure_type", flat=True)
+        )
+        assert set(declared_rows) == set(expected_effective)
+        if expected_label:
+            uncat = CaseProcedure.objects.get(case=case, procedure_type="nao_catalogado")
+            assert uncat.custom_label == expected_label
+        if expected_effective == ("nao_catalogado",):
+            sem_event = CaseEvent.objects.get(
+                case=case, event_type=CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO
+            )
+            assert sem_event.payload["trigger"] == "entry_catch_all"
+            assert sem_event.payload["declared_group"] == "radiointervencao"
+
+
+@pytest.mark.django_db
+def test_orchestrator_grouped_post_confirmation_mixed_records_ignored_procedures(
+    owner_user: User,
+) -> None:
+    """Slice 002 (R1): pós-confirmação com detecção dentro+fora grava ignored_procedures."""
+    from apps.cases.models import ActorType, CaseEvent
+    from apps.cases.procedure_review import (
+        PROCEDURE_REVIEW_VERSION,
+        anonymized_text_digest_for_case,
+        pseudonym_map_digest_for_case,
+        source_fingerprint_for_case,
+    )
+
+    nir_user = User.objects.create_user(username="nir-orch-mix", password="x")
+    with override_settings(STORAGES=_MEMORY_STORAGES):
+        case = _make_grouped_extracting_case(owner=owner_user, declared_group="cardiologia")
+        review = CaseEvent.objects.create(
+            case=case,
+            event_type=CaseEventType.CASE_GATE_PROCEDURE_DIVERGENCE,
+            actor_type=ActorType.SYSTEM,
+            actor=None,
+            actor_role=SYSTEM_ROLE,
+            payload={
+                "declared_group": "cardiologia",
+                "classification": {"art_perif": "missing_declaration"},
+                "source_fingerprint": source_fingerprint_for_case(case),
+                "anonymized_text_digest": anonymized_text_digest_for_case(case),
+                "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+            },
+        )
+        CaseEvent.objects.create(
+            case=case,
+            event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
+            actor_type=ActorType.USER,
+            actor=nir_user,
+            actor_role="nir",
+            payload={
+                "version": PROCEDURE_REVIEW_VERSION,
+                "review_event_id": review.pk,
+                "previous_declared_group": "cardiologia",
+                "confirmed_group": "cardiologia",
+                "selection_changed": False,
+                "justification": "Mantido cardiologia.",
+                "source_fingerprint": source_fingerprint_for_case(case),
+                "anonymized_text_digest": anonymized_text_digest_for_case(case),
+                "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+            },
+        )
+        fake = ScriptedLlmClient(
+            [
+                json.dumps(_artifact(["cat_cardiaco", "art_perif"])),
+                json.dumps(_llm2_response(["cat_cardiaco"])),
+            ]
+        )
+        _run(case, fake)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert case.declared_group == "cardiologia"
+    applied = CaseEvent.objects.get(
+        case=case, event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED
+    )
+    assert applied.payload["outcome"] == "recommend"
+    assert applied.payload["confirmed_group"] == "cardiologia"
+    assert applied.payload["effective_procedures"] == ["cat_cardiaco"]
+    assert applied.payload["ignored_procedures"] == ["art_perif"]

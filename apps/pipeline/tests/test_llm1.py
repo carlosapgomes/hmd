@@ -621,8 +621,8 @@ def test_grouped_case_divergence_retains_with_digests(owner_user: User) -> None:
 
 
 @pytest.mark.django_db
-def test_grouped_case_post_confirmation_fallback_catch_all(owner_user: User) -> None:
-    """Slice 004 (R3): pós-confirmação sem detecção compatível cai no fallback catch-all."""
+def test_grouped_case_post_confirmation_sem_recomendacao_preserves_group(owner_user: User) -> None:
+    """Slice 002 (R1): pós-confirmação sem exame do grupo abre Sem recomendação sem mudar grupo."""
     from apps.cases.models import CaseEvent
     from apps.cases.procedure_review import (
         PROCEDURE_REVIEW_VERSION,
@@ -648,7 +648,7 @@ def test_grouped_case_post_confirmation_fallback_catch_all(owner_user: User) -> 
             "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
         },
     )
-    CaseEvent.objects.create(
+    conf = CaseEvent.objects.create(
         case=case,
         event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
         actor_type=ActorType.USER,
@@ -668,7 +668,7 @@ def test_grouped_case_post_confirmation_fallback_catch_all(owner_user: User) -> 
     )
 
     # LLM1 detecta apenas procedimento fora do grupo confirmado (ou vazio)
-    artifact_no_match = {**_artifact([]), "angio_fav": None}
+    artifact_no_match = {**_artifact(["cat_cardiaco"]), "angio_fav": None}
     fake = ScriptedLlmClient([json.dumps(artifact_no_match)])
 
     result = _run(case, fake)
@@ -676,11 +676,61 @@ def test_grouped_case_post_confirmation_fallback_catch_all(owner_user: User) -> 
 
     assert result.has_divergence is False
     assert case.manual_review_required is False
-    assert case.declared_group == "radiointervencao"
+    assert case.declared_group == "angioplastia_membros"
     row = CaseProcedure.objects.get(
         case=case, procedure_type="nao_catalogado", declared_by_nir=True
     )
-    assert row.custom_label != ""
-    assert CaseEvent.objects.filter(
+    assert row.custom_label == "Cateterismo cardíaco"
+    assert row.detection_status == DetectionStatus.NOT_DETECTED
+    extra = CaseProcedure.objects.get(
+        case=case, procedure_type="cat_cardiaco", declared_by_nir=False
+    )
+    assert extra.detection_status == DetectionStatus.DETECTED
+
+    applied = CaseEvent.objects.get(
         case=case, event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED
-    ).exists()
+    )
+    assert applied.payload["outcome"] == "sem_recomendacao"
+    assert applied.payload["confirmed_group"] == "angioplastia_membros"
+    assert applied.payload["effective_procedures"] == ["nao_catalogado"]
+    assert applied.payload["ignored_procedures"] == ["cat_cardiaco"]
+    assert "fallback_catch_all" not in applied.payload
+    assert "resolved_group" not in applied.payload
+
+    sem_event = CaseEvent.objects.get(
+        case=case, event_type=CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO
+    )
+    assert sem_event.payload == {
+        "declared_group": "angioplastia_membros",
+        "trigger": "confirmed",
+        "detected": ["cat_cardiaco"],
+        "confirmation_event_id": conf.pk,
+    }
+
+
+@pytest.mark.django_db
+def test_materialize_group_procedures_overwrites_empty_custom_label(owner_user: User) -> None:
+    """Slice 002 (R1): _materialize_group_procedures sobrescreve custom_label mesmo se vazio."""
+    from apps.pipeline.llm1_service import _materialize_group_procedures
+
+    case = _make_grouped_llm_extracting_case(owner=owner_user, declared_group="radiointervencao")
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Rótulo obsoleto",
+        declared_by_nir=True,
+    )
+
+    _materialize_group_procedures(
+        case,
+        effective_types=("dren_biliar",),
+        detected_types=("dren_biliar", "nao_catalogado"),
+        custom_label="",
+        user=None,
+        role=SYSTEM_ROLE,
+    )
+
+    row = CaseProcedure.objects.get(case=case, procedure_type="nao_catalogado")
+    assert row.custom_label == ""
+    assert row.declared_by_nir is False
+    assert row.detection_status == DetectionStatus.DETECTED

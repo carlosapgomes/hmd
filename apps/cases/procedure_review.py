@@ -77,8 +77,8 @@ _CATALOG_ORDER: dict[str, int] = {
 _CATALOG_TYPES = frozenset(_CATALOG_ORDER)
 _GROUP_SLUGS = frozenset(group.slug for group in PROCEDURE_GROUPS)
 _CATCH_ALL_GROUP = "radiointervencao"
-_POLICY_RECOMMENDATIONS = frozenset({"recomenda_aceitar", "recomenda_recusar"})
-_LLM_SUGGESTIONS = frozenset({"aceitar", "recusar"})
+_POLICY_RECOMMENDATIONS = frozenset({"recomenda_aceitar", "recomenda_recusar", "sem_recomendacao"})
+_LLM_SUGGESTIONS = frozenset({"aceitar", "recusar", "sem_recomendacao"})
 
 # Classes de detecção que contam como "detectado" na revisão original (D3:
 # somente ``match`` e ``missing_declaration``; ``not_detected`` não).
@@ -548,6 +548,17 @@ def build_doctor_confirmation_notice(case: Case) -> dict[str, object] | None:
         return None
     from django.utils.timezone import localtime as _localtime
 
+    outcome_raw = applied.payload.get("outcome")
+    outcome = outcome_raw if isinstance(outcome_raw, str) else ""
+    ignored_types = _sanitized_procedure_list(applied.payload.get("ignored_procedures"))
+    ignored_labels = tuple(safe_procedure_label(pt) for pt in ignored_types)
+    sem_recomendacao_text = ""
+    if outcome == "sem_recomendacao" and is_group_payload:
+        sem_recomendacao_text = (
+            "nenhum exame do grupo confirmado foi detectado na nova extração — "
+            f"o caso segue sem recomendação em {confirmed_label}"
+        )
+
     timestamp = confirmation.timestamp
     return {
         "confirmed_procedures": confirmed,
@@ -560,6 +571,9 @@ def build_doctor_confirmation_notice(case: Case) -> dict[str, object] | None:
         "new_detected": new_detected,
         "new_label": _ordered_labels(new_detected),
         "show_new_detection": tuple(new_detected) != tuple(original),
+        "outcome": outcome,
+        "ignored": ignored_labels,
+        "sem_recomendacao_text": sem_recomendacao_text,
         "author_display": author_display,
         "author_role": confirmation.actor_role or "",
         "confirmed_at": _localtime(timestamp).strftime("%d/%m/%Y %H:%M") if timestamp else "",
@@ -641,12 +655,53 @@ def event_detail_lines(event: CaseEvent) -> list[str]:
         if isinstance(justification, str) and justification.strip():
             lines.append(f"Justificativa: {justification.strip()}")
         return lines
+    if event_type == CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO:
+        declared_group = payload.get("declared_group")
+        group_label = (
+            _group_label(declared_group)
+            if isinstance(declared_group, str) and declared_group in _GROUP_SLUGS
+            else str(declared_group or "")
+        )
+        trigger = payload.get("trigger")
+        trigger_labels = {
+            "confirmed": "após confirmação do NIR",
+            "entry_catch_all": "entrada sem exame catalogado",
+        }
+        trigger_text = (
+            trigger_labels.get(trigger, trigger)
+            if isinstance(trigger, str) and trigger
+            else "automático"
+        )
+        detected = _sanitized_procedure_list(payload.get("detected"))
+        detected_text = (
+            f"Detectados: {_ordered_labels(detected)}."
+            if detected
+            else "Nenhum procedimento detectado."
+        )
+        return [f"Sem recomendação aberta em {group_label} ({trigger_text}). {detected_text}"]
     if event_type == CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED:
-        effective = _sanitized_procedure_list(payload.get("effective_procedures"))
+        outcome = payload.get("outcome")
+        ignored = _sanitized_procedure_list(payload.get("ignored_procedures"))
         automatic = _sanitized_procedure_list(payload.get("automatic_procedures"))
-        if not effective:
-            return []
-        lines = [f"Conjunto em análise: {_ordered_labels(effective)}."]
+        if outcome == "sem_recomendacao":
+            confirmed_group = payload.get("confirmed_group")
+            group_label = (
+                _group_label(confirmed_group)
+                if isinstance(confirmed_group, str) and confirmed_group in _GROUP_SLUGS
+                else str(confirmed_group or "")
+            )
+            first_line = f"Sem recomendação em {group_label}: nenhum exame do grupo detectado na nova extração."
+            if ignored:
+                first_line = f"{first_line} Ignorados: {_ordered_labels(ignored)}."
+            lines = [first_line]
+        else:
+            effective = _sanitized_procedure_list(payload.get("effective_procedures"))
+            if not effective:
+                return []
+            first_line = f"Conjunto em análise: {_ordered_labels(effective)}."
+            if outcome == "recommend" and ignored:
+                first_line = f"{first_line} Ignorados (fora do grupo): {_ordered_labels(ignored)}."
+            lines = [first_line]
         if automatic:
             lines.append(f"Detecção automática registrada: {_ordered_labels(automatic)}.")
         else:
@@ -820,10 +875,14 @@ def is_processing_complete(case: Case) -> bool:
         return False
     if set(procedures) != set(effective):
         return False
-    for entry in procedures.values():
+    for proc_type, entry in procedures.items():
         if not isinstance(entry, dict):
             return False
-        if entry.get("suggestion") not in _LLM_SUGGESTIONS:
+        suggestion = entry.get("suggestion")
+        if suggestion not in _LLM_SUGGESTIONS:
+            return False
+        policy_rec = policy_result[proc_type].get("recommendation")
+        if (suggestion == "sem_recomendacao") != (policy_rec == "sem_recomendacao"):
             return False
     aggregate = suggested.get("aggregate")
     if not isinstance(aggregate, dict):
@@ -835,6 +894,15 @@ def is_processing_complete(case: Case) -> bool:
         isinstance(entry, dict) and entry.get("suggestion") == "recusar"
         for entry in procedures.values()
     )
-    expected = "recusar" if any_refused else "aceitar"
+    any_sem_recomendacao = any(
+        isinstance(entry, dict) and entry.get("suggestion") == "sem_recomendacao"
+        for entry in procedures.values()
+    )
+    if any_refused:
+        expected = "recusar"
+    elif any_sem_recomendacao:
+        expected = "sem_recomendacao"
+    else:
+        expected = "aceitar"
     aggregate_matches: bool = aggregate_suggestion == expected
     return aggregate_matches

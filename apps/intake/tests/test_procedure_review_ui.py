@@ -971,3 +971,57 @@ def test_procedure_review_form_uses_seven_surem_groups(
     case.refresh_from_db()
     assert case.status == CaseStatus.AWAITING_DOCTOR
     assert case.declared_group == "cardiologia"
+
+
+def test_procedure_review_card_explains_group_outcome_and_radio_retention(
+    client: Client, nir_user: User, _seeded_prompts: None
+) -> None:
+    """Slice 004 R2: card explica desfecho sem troca automática e retenção em radiointervenção."""
+    fake = ScriptedLlmClient([json.dumps(_artifact(["cat_cardiaco"]))])
+    with _chain(fake):
+        case = create_case_with_documents(
+            user=nir_user,
+            role=NIR_ROLE,
+            file=_uploaded(),
+            declared_group="radiointervencao",
+        )
+    case.refresh_from_db()
+    assert case.manual_review_required is True
+
+    client.force_login(nir_user)
+    body = client.get(reverse("intake:case_detail", args=[case.case_id])).content.decode()
+
+    assert "Sem recomendação" in body
+    assert "nunca troca o grupo" in body
+    assert "Cateterismo cardíaco" in body
+    parser = _parse(body)
+    selected = [value for value, _, is_selected in parser.options if is_selected]
+    assert selected == ["radiointervencao"]
+
+
+def test_procedure_review_retain_preserves_uncataloged_custom_label(
+    client: Client, nir_user: User, _seeded_prompts: None
+) -> None:
+    """Slice 004 R2: ramo retain preserva procedimento_nao_catalogado_nome na row detectada."""
+    artifact = _artifact(["nao_catalogado"])
+    raw_pedido = artifact["pedido"]
+    assert isinstance(raw_pedido, dict)
+    pedido = dict(raw_pedido)
+    pedido["procedimento_nao_catalogado_nome"] = "Embolização esplênica"
+    artifact["pedido"] = pedido
+    fake = ScriptedLlmClient([json.dumps(artifact)])
+    with _chain(fake):
+        case = create_case_with_documents(
+            user=nir_user,
+            role=NIR_ROLE,
+            file=_uploaded(),
+            declared_group="neurointervencao",
+        )
+    case.refresh_from_db()
+    assert case.manual_review_required is True
+    row = case.procedures.get(procedure_type="nao_catalogado")
+    assert row.custom_label == "Embolização esplênica"
+
+    client.force_login(nir_user)
+    body = client.get(reverse("intake:case_detail", args=[case.case_id])).content.decode()
+    assert "Sem recomendação — Embolização esplênica" in body

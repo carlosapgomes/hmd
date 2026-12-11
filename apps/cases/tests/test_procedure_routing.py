@@ -124,3 +124,63 @@ def test_admin_blocks_removing_last_specialty() -> None:
     )
     model_admin.delete_model(request, extra_routing)
     assert ProcedureSpecialtyRouting.objects.filter(procedure_type="cat_cardiaco").count() == 1
+
+
+# ── Slice 001 (sem-recomendacao-por-grupo): roteamento por grupo ───────────
+
+
+@pytest.mark.django_db
+def test_get_specialties_for_group_seed_and_edited_mn() -> None:
+    """R2: get_specialties_for_group retorna união das especialidades do grupo (seed e M:N editado)."""
+    from apps.cases.routing import get_specialties_for_group
+
+    assert get_specialties_for_group("cardiologia") == frozenset({"cardio"})
+    assert get_specialties_for_group("neurointervencao") == frozenset({"neuro"})
+    assert get_specialties_for_group("radiointervencao") == frozenset({"radio"})
+    assert get_specialties_for_group("angioplastia_membros") == frozenset({"angio"})
+
+    # Edição M:N: adicionar angio a angio_carotidas amplia neurointervencao
+    angio = DoctorSpecialty.objects.get(name="angio")
+    ProcedureSpecialtyRouting.objects.create(procedure_type="angio_carotidas", specialty=angio)
+    assert get_specialties_for_group("neurointervencao") == frozenset({"neuro", "angio"})
+
+
+@pytest.mark.django_db
+def test_get_specialties_for_group_fallback_only_when_entire_group_unlinked() -> None:
+    """R2: fallback {radio} só ocorre quando nenhum tipo do grupo tem vínculo (não vaza por 1 tipo)."""
+    from apps.cases.routing import get_specialties_for_group
+
+    # Desvincular apenas 1 dos 2 tipos de cardiologia → ainda retorna {"cardio"}, sem vazar para radio
+    ProcedureSpecialtyRouting.objects.filter(procedure_type="cat_cardiaco").delete()
+    assert get_specialties_for_group("cardiologia") == frozenset({"cardio"})
+
+    # Desvincular todos os tipos de cardiologia → fallback {radio}
+    ProcedureSpecialtyRouting.objects.filter(procedure_type="angio_coronariana").delete()
+    assert get_specialties_for_group("cardiologia") == frozenset({FALLBACK_SPECIALTY})
+
+
+@pytest.mark.django_db
+def test_get_groups_for_specialties() -> None:
+    """R2: get_groups_for_specialties retorna grupos com interseção não vazia."""
+    from apps.cases.routing import get_groups_for_specialties
+
+    assert get_groups_for_specialties([]) == frozenset()
+    assert get_groups_for_specialties(["neuro"]) == frozenset({"neurointervencao"})
+    assert get_groups_for_specialties(["cardio"]) == frozenset({"cardiologia"})
+    assert get_groups_for_specialties(["radio"]) == frozenset({"radiointervencao"})
+    assert get_groups_for_specialties(["angio"]) == frozenset(
+        {"angioplastia_membros", "arteriografia", "filtro_veia_cava", "implante_permicath"}
+    )
+
+
+@pytest.mark.django_db
+def test_specialties_for_declared_row_grouped_vs_legacy() -> None:
+    """R2: nao_catalogado em caso com grupo usa o grupo; histórico sem grupo usa o M:N do tipo."""
+    from apps.cases.routing import specialties_for_declared_row
+
+    assert specialties_for_declared_row("neurointervencao", "nao_catalogado") == frozenset(
+        {"neuro"}
+    )
+    assert specialties_for_declared_row("cardiologia", "nao_catalogado") == frozenset({"cardio"})
+    assert specialties_for_declared_row("", "nao_catalogado") == frozenset({"radio"})
+    assert specialties_for_declared_row("cardiologia", "cat_cardiaco") == frozenset({"cardio"})

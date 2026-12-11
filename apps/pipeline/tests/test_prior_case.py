@@ -953,3 +953,47 @@ def test_legacy_mode_uncataloged_excluded_from_prior_case(owner_user: User) -> N
     _declare(current, UNCATALOGED_PROCEDURE_TYPE)
 
     assert lookup_prior_case_context(current, UNCATALOGED_PROCEDURE_TYPE) is None
+
+
+@_NEW_MODE
+@pytest.mark.django_db
+def test_new_mode_sem_recomendacao_in_group_records_prior_case_origin_none(
+    owner_user: User,
+) -> None:
+    """Slice 005 R2: «Sem recomendação» em grupo retorna None e grava PRIOR_CASE_LOOKUP com origem 'none'."""
+    from apps.cases.events import CaseEventType
+    from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE
+
+    current = _make_s1_case(
+        owner_user,
+        created_at=_decided_at(0.0),
+        agency_record_number="88803",
+        patient_name="Maria da Silva",
+        patient_cns=_S1_CNS_A,
+    )
+    Case.objects.filter(pk=current.pk).update(declared_group="neurointervencao")
+    decided_at = _decided_at(3.0, reference=current.created_at)
+    prior = _make_s1_case(
+        owner_user,
+        created_at=decided_at,
+        agency_record_number="88803",
+        patient_name="Maria da Silva",
+        patient_cns=_S1_CNS_A,
+    )
+    Case.objects.filter(pk=prior.pk).update(declared_group="neurointervencao")
+    _declare(prior, UNCATALOGED_PROCEDURE_TYPE)
+    _decide(
+        prior,
+        UNCATALOGED_PROCEDURE_TYPE,
+        disposition=DoctorDisposition.DENIED,
+        reason="negado",
+        decided_at=decided_at,
+    )
+    _declare(current, UNCATALOGED_PROCEDURE_TYPE)
+
+    assert lookup_prior_case_context(current, UNCATALOGED_PROCEDURE_TYPE) is None
+    record_prior_case_lookups(current, user=None, role="system")
+
+    event = current.events.get(event_type=CaseEventType.PRIOR_CASE_LOOKUP)
+    assert event.payload["origin"] == "none"
+    assert event.payload["matched"] is False

@@ -40,6 +40,7 @@ destaque na thread); ``case_ack`` (POST novo) confirma o recebimento no estado
 import logging
 import uuid
 from collections import Counter
+from collections.abc import Iterable
 from typing import cast
 from urllib.parse import urlencode
 
@@ -81,8 +82,8 @@ from apps.cases.navigation import resolve_safe_next_url
 from apps.cases.procedure_catalog import (
     PROCEDURE_GROUPS,
     PROCEDURE_PROFILES,
+    display_procedure_label,
     get_procedure_group,
-    safe_procedure_label,
 )
 from apps.cases.procedure_review import (
     has_procedure_review_marker,
@@ -225,9 +226,13 @@ def _my_cases_procedure_labels(case: Case) -> list[str]:
     if not rows:
         return []
     if case.declared_group:
-        relevant = [row for row in rows if row.detection_status != DetectionStatus.NOT_DETECTED]
-        if not relevant:
-            relevant = rows
+        declared_rows = [row for row in rows if row.declared_by_nir]
+        if declared_rows:
+            relevant = declared_rows
+        else:
+            relevant = [row for row in rows if row.detection_status != DetectionStatus.NOT_DETECTED]
+            if not relevant:
+                relevant = rows
     else:
         relevant = [row for row in rows if row.declared_by_nir]
     ordered = sorted(
@@ -237,7 +242,17 @@ def _my_cases_procedure_labels(case: Case) -> list[str]:
             row.procedure_type,
         ),
     )
-    return [safe_procedure_label(row.procedure_type, row.custom_label) for row in ordered]
+    return [display_procedure_label(row.procedure_type, row.custom_label) for row in ordered]
+
+
+def _ordered_procedure_types(procedure_types: Iterable[str]) -> list[str]:
+    """Ordem canônica do catálogo com tipos fora do catálogo (incl. ``nao_catalogado``) ao fim."""
+    present = set(procedure_types)
+    ordered = [
+        procedure_type for procedure_type in _PROCEDURE_LABELS_BY_TYPE if procedure_type in present
+    ]
+    ordered.extend(sorted(present - set(_PROCEDURE_LABELS_BY_TYPE)))
+    return ordered
 
 
 def _procedure_rows(case: Case) -> list[dict[str, object]]:
@@ -251,15 +266,12 @@ def _procedure_rows(case: Case) -> list[dict[str, object]]:
     a origem. Ordem canônica do catálogo; tipo fora do catálogo ao fim.
     """
     rows_by_type = {row.procedure_type: row for row in case.procedures.all()}
-    ordered_types = [
-        procedure_type
-        for procedure_type in _PROCEDURE_LABELS_BY_TYPE
-        if procedure_type in rows_by_type
-    ]
-    ordered_types.extend(sorted(set(rows_by_type) - set(_PROCEDURE_LABELS_BY_TYPE)))
+    ordered_types = _ordered_procedure_types(rows_by_type)
     return [
         {
-            "label": _PROCEDURE_LABELS_BY_TYPE.get(procedure_type, procedure_type),
+            "label": display_procedure_label(
+                procedure_type, rows_by_type[procedure_type].custom_label
+            ),
             "is_declared": rows_by_type[procedure_type].declared_by_nir,
             "detection": (
                 rows_by_type[procedure_type].detection_status
@@ -305,14 +317,14 @@ def _procedure_decisions(case: Case) -> list[dict[str, str]]:
     """
     rows_by_type = {row.procedure_type: row for row in case.procedures.all()}
     decisions: list[dict[str, str]] = []
-    for procedure_type, label in _PROCEDURE_LABELS_BY_TYPE.items():
-        row = rows_by_type.get(procedure_type)
-        if row is None or row.doctor_disposition not in _DECIDED_DISPOSITIONS:
+    for procedure_type in _ordered_procedure_types(rows_by_type):
+        row = rows_by_type[procedure_type]
+        if row.doctor_disposition not in _DECIDED_DISPOSITIONS:
             continue
         disposition = row.doctor_disposition
         decisions.append(
             {
-                "label": label,
+                "label": display_procedure_label(procedure_type, row.custom_label),
                 "disposition": disposition,
                 "disposition_label": _DISPOSITION_LABELS.get(disposition, disposition),
                 "reason": row.doctor_reason,

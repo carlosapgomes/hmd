@@ -83,15 +83,12 @@ def queue_counters(request: HttpRequest) -> dict[str, int]:
         from apps.doctor.views import TAB_STATUSES as DOCTOR_TAB_STATUSES
 
         access = DoctorAccess(user, active_role=active_role)
+        access_q = access.access_q()
 
         def _doctor_count(statuses: tuple[CaseStatus, ...]) -> int:
             cases = Case.objects.filter(status__in=statuses)
-            allowed_types = access.allowed_types
-            if allowed_types is not None:
-                cases = cases.filter(
-                    procedures__declared_by_nir=True,
-                    procedures__procedure_type__in=allowed_types,
-                )
+            if access_q is not None:
+                cases = cases.filter(access_q)
             return cases.values("case_id").distinct().count()
 
         counters["doctor_pending_count"] = _doctor_count(DOCTOR_TAB_STATUSES["aguardando"])
@@ -104,11 +101,8 @@ def queue_counters(request: HttpRequest) -> dict[str, int]:
             doctor_decided_at__gte=start,
             doctor_decided_at__lt=end,
         )
-        if access.allowed_types is not None:
-            decided_today = decided_today.filter(
-                procedures__declared_by_nir=True,
-                procedures__procedure_type__in=access.allowed_types,
-            )
+        if access_q is not None:
+            decided_today = decided_today.filter(access_q)
         counters["doctor_decided_count"] = decided_today.values("case_id").distinct().count()
     if active_role in ("scheduler", "admin"):
         from apps.cases.day_bounds import local_day_bounds

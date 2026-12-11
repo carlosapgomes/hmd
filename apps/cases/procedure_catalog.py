@@ -330,6 +330,14 @@ def safe_procedure_label(procedure_type: str, custom_label: str = "") -> str:
         return cleaned_custom or procedure_type
 
 
+def display_procedure_label(procedure_type: str, custom_label: str = "") -> str:
+    """Rótulo de exibição nas superfícies UI (prefixa ``Sem recomendação — `` para nao_catalogado)."""
+    label = safe_procedure_label(procedure_type, custom_label)
+    if procedure_type == UNCATALOGED_PROCEDURE_TYPE:
+        return f"Sem recomendação — {label}"
+    return label
+
+
 def catalog_problems() -> tuple[str, ...]:
     """Problemas de coerência do registro (vazio = catálogo íntegro).
 

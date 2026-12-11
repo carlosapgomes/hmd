@@ -116,6 +116,7 @@ EVENT_LABELS: dict[str, str] = {
     CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED: "Confirmação aplicada ao processamento",
     CaseEventType.CASE_PROCEDURE_REVIEW_INVALIDATED: "Confirmação desconsiderada",
     CaseEventType.CASE_PROCEDURE_REPROCESS_ENQUEUE_FAILED: ("Falha ao enfileirar reprocessamento"),
+    CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO: "Sem recomendação aberta no grupo",
 }
 
 # Categoria do badge por tipo (R1) — cobertura COMPLETA do enum.
@@ -183,6 +184,7 @@ EVENT_BADGE_CSS: dict[str, str] = {
     # Falha de enqueue pós-confirmação (confirm-nir, slice 003): erro
     # operacional observável — vermelho pelo payload/sufixo, como os demais.
     CaseEventType.CASE_PROCEDURE_REPROCESS_ENQUEUE_FAILED: BADGE_FAILURE,
+    CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO: BADGE_ATTENTION,
 }
 
 

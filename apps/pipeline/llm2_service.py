@@ -28,6 +28,7 @@ import copy
 import json
 import logging
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -38,6 +39,7 @@ from pydantic import ValidationError as PydanticValidationError
 from apps.cases.events import CaseEventType
 from apps.cases.exam_ordering import sort_tracked_exams_most_recent_first
 from apps.cases.models import ActorType, Case, CaseEvent, CaseStatus
+from apps.cases.procedure_catalog import UNCATALOGED_PROCEDURE_TYPE, get_procedure_group
 from apps.cases.procedure_review import (
     REASON_ANONYMIZATION_MISSING,
     REASON_ANONYMIZED_MISMATCH,
@@ -135,6 +137,8 @@ def _response_covers_declared(validated: Llm2Response, declared: Sequence[str]) 
 def _decode_and_validate(
     raw_response: str,
     declared: Sequence[str],
+    *,
+    sem_recomendacao_types: AbstractSet[str] = frozenset(),
 ) -> tuple[Llm2Response | None, GuardReason | None]:
     """Parse tolerante + validação strict + igualdade de conjunto + language guard."""
     try:
@@ -147,6 +151,11 @@ def _decode_and_validate(
         return None, "schema"
     if not _response_covers_declared(validated, declared):
         return None, "schema"
+    if any(
+        item.suggestion == "sem_recomendacao" and item.procedure_type not in sem_recomendacao_types
+        for item in validated.procedures
+    ):
+        return None, "schema"
     artifact = validated.model_dump(mode="json")
     if collect_forbidden_terms(texts=_narrative_texts(artifact)):
         return None, "language"
@@ -158,16 +167,22 @@ def _call_with_corrective_retry(
     messages: Sequence[dict[str, str]],
     json_schema: dict[str, Any],
     declared: Sequence[str],
+    *,
+    sem_recomendacao_types: AbstractSet[str] = frozenset(),
 ) -> tuple[Llm2Response, bool]:
     """Uma chamada + no máximo 1 retry corretivo tipado (regime do 004)."""
     raw_response = client.complete(settings.LLM2_MODEL, list(messages), json_schema=json_schema)
-    validated, failure = _decode_and_validate(raw_response, declared)
+    validated, failure = _decode_and_validate(
+        raw_response, declared, sem_recomendacao_types=sem_recomendacao_types
+    )
     if validated is not None:
         return validated, False
     assert failure is not None
     corrected = _append_instruction(messages, _RETRY_INSTRUCTION_BY_REASON[failure])
     retry_response = client.complete(settings.LLM2_MODEL, corrected, json_schema=json_schema)
-    validated, failure = _decode_and_validate(retry_response, declared)
+    validated, failure = _decode_and_validate(
+        retry_response, declared, sem_recomendacao_types=sem_recomendacao_types
+    )
     if validated is not None:
         return validated, True
     assert failure is not None
@@ -242,15 +257,37 @@ def _lookup_prior_context(case: Case, declared: Sequence[str]) -> list[PriorCase
 
 
 def _review_context(case: Case) -> str | None:
-    """Contexto técnico da confirmação para a LLM2 (D5, sem PHI, sem justificativa).
+    """Contexto técnico da confirmação para a LLM2 (D5/D7, sem PHI, sem justificativa).
 
-    Só quando há confirmação vigente: nomeia o singleton no prompt renderizado
-    como contexto técnico — nunca como indicação/aprovação clínica — sem
-    autor, sem justificativa e sem evidência nova. ``None`` = caminho
-    automático (prompt histórico intacto).
+    Só quando há confirmação vigente: para confirmação de grupo, nomeia o grupo
+    confirmado (e explicita ausência de exame do grupo quando em
+    ``sem_recomendacao``); para confirmação legada, nomeia o singleton.
+    ``None`` = caminho automático (prompt histórico intacto).
     """
-    effective, _event = get_valid_confirmation(case)
-    if effective is None or len(effective) != 1:
+    effective, event = get_valid_confirmation(case)
+    if effective is None or event is None:
+        return None
+    payload = event.payload
+    if isinstance(payload, dict) and "confirmed_group" in payload:
+        confirmed_group = str(payload["confirmed_group"])
+        group_label = get_procedure_group(confirmed_group).label
+        if effective == (UNCATALOGED_PROCEDURE_TYPE,):
+            return (
+                f"Contexto técnico: grupo confirmado após revisão humana: {group_label} "
+                f"({confirmed_group}), sem exame catalogado do grupo detectado na nova "
+                "extração (desfecho: sem recomendação). "
+                "A confirmação não é indicação nem aprovação clínica; "
+                "use os dados comuns disponíveis e explicite ausências; "
+                "não invente itens ou evidências."
+            )
+        return (
+            f"Contexto técnico: grupo confirmado após revisão humana: {group_label} "
+            f"({confirmed_group}). "
+            "A confirmação não é indicação nem aprovação clínica; "
+            "use os dados comuns disponíveis e explicite ausências; "
+            "não invente itens ou evidências."
+        )
+    if len(effective) != 1:
         return None
     return (
         f"Contexto técnico: procedimento confirmado após revisão humana: {effective[0]}. "
@@ -369,15 +406,17 @@ def _final_suggestions(
 def _aggregate(final_suggestions: dict[str, dict[str, object]]) -> dict[str, object]:
     """Agregado do caso (consultivo): qualquer recusa ⇒ recusa; senão sem_recomendacao se houver."""
     refused_reasons: list[str] = []
+    any_refused = False
     has_sem_recomendacao = False
     for entry in final_suggestions.values():
         if entry["suggestion"] == "recusar":
+            any_refused = True
             motivos = entry["motivos"]
             if isinstance(motivos, list):
                 refused_reasons.extend(str(reason) for reason in motivos)
         elif entry["suggestion"] == "sem_recomendacao":
             has_sem_recomendacao = True
-    if refused_reasons:
+    if any_refused:
         return {"suggestion": "recusar", "motivos": refused_reasons}
     if has_sem_recomendacao:
         return {"suggestion": "sem_recomendacao", "motivos": []}
@@ -477,9 +516,18 @@ def run_llm2_summarization(
             _pre_validity.reason if _pre_validity is not None else None,
         )
 
+    sem_recomendacao_types = frozenset(
+        procedure_type
+        for procedure_type, entry in policy_result.items()
+        if entry.get("recommendation") == "sem_recomendacao"
+    )
     client = get_llm_client()
     validated, retry_used = _call_with_corrective_retry(
-        client, messages, json_schema, declared_types
+        client,
+        messages,
+        json_schema,
+        declared_types,
+        sem_recomendacao_types=sem_recomendacao_types,
     )
 
     # Assert pós-call: a resposta validada também não vaza valor real.

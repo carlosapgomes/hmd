@@ -1654,7 +1654,7 @@ def test_detail_displays_declared_group_custom_label_and_sem_recomendacao(
 
     assert "Grupo informado pelo NIR" in body
     assert "Radiointervenção" in body
-    assert "Biópsia hepática" in body
+    assert "Sem recomendação — Biópsia hepática" in body
     assert "Sem recomendação" in body
     assert "Marevan em uso" in body
     assert 'text-bg-success mb-2">Aceitar</span>' not in body

@@ -523,3 +523,52 @@ def test_backfill_flow_lists_decision_in_decider_tab(
     assert str(fresh.case_id) in alien_page
     assert "Paciente Backfill Fluxo" in alien_page
     assert doctor.display_name in alien_page
+
+
+@pytest.mark.django_db
+def test_decided_today_routes_sem_recomendacao_by_declared_group(
+    client: Client,
+    nir_user: User,
+    user_factory: Callable[..., User],
+    assign_specialties: Callable[[User, Sequence[str]], None],
+    login_user: Callable[[User, str], None],
+) -> None:
+    """Slice 003 R2: aba Decididos Hoje filtra nao_catalogado por grupo e ?subtype=."""
+    decider = user_factory("dec-grp-neuro", (DOCTOR_ROLE,))
+    assign_specialties(decider, ("neuro",))
+    doc_radio = user_factory("dec-grp-radio", (DOCTOR_ROLE,))
+    assign_specialties(doc_radio, ("radio",))
+    generalist = user_factory("dec-grp-geral", (DOCTOR_ROLE,))
+
+    neuro_case = Case.objects.create(
+        created_by=nir_user,
+        declared_group="neurointervencao",
+        patient_name="Paciente Decidido Neuro",
+    )
+    CaseProcedure.objects.create(
+        case=neuro_case,
+        procedure_type="nao_catalogado",
+        custom_label="Exame Neuro",
+        declared_by_nir=True,
+    )
+    _advance_to_awaiting_doctor(neuro_case)
+    record_doctor_procedure_decisions(
+        neuro_case,
+        {"nao_catalogado": ("approved", "")},
+        user=decider,
+        role=DOCTOR_ROLE,
+    )
+
+    login_user(decider, DOCTOR_ROLE)
+    neuro_page, _ = _decided_bodies(client)
+    assert str(neuro_case.case_id) in neuro_page
+
+    login_user(doc_radio, DOCTOR_ROLE)
+    radio_page, _ = _decided_bodies(client)
+    assert str(neuro_case.case_id) not in radio_page
+
+    login_user(generalist, DOCTOR_ROLE)
+    gen_neuro, _ = _decided_bodies(client, {"subtype": "neuro"})
+    gen_radio, _ = _decided_bodies(client, {"subtype": "radio"})
+    assert str(neuro_case.case_id) in gen_neuro
+    assert str(neuro_case.case_id) not in gen_radio

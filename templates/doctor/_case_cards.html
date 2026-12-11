@@ -117,6 +117,15 @@ detalhe read-only (`case_detail.html`).
             {{ procedure_review_notice.author_display }} em {{ procedure_review_notice.confirmed_at }}
           </dd>
         </dl>
+        {% if procedure_review_notice.sem_recomendacao_text %}
+        <p class="small mb-2"><strong>Desfecho:</strong> {{ procedure_review_notice.sem_recomendacao_text }}.</p>
+        {% endif %}
+        {% if procedure_review_notice.ignored %}
+        <p class="small mb-2">
+          <strong>Ignorados (fora do grupo confirmado):</strong>
+          {{ procedure_review_notice.ignored|join:", " }}.
+        </p>
+        {% endif %}
         {% if procedure_review_notice.justification %}
         <p class="small mb-2"><strong>Justificativa do NIR:</strong> {{ procedure_review_notice.justification }}</p>
         {% endif %}

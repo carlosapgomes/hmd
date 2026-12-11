@@ -305,3 +305,88 @@ def test_user_and_system_events_have_distinct_badges() -> None:
     assert event_badge_css(CaseEventType.CASE_PROCEDURES_DECLARED) != event_badge_css(
         CaseEventType.CASE_STATUS_ANONYMIZING
     )
+
+
+def test_sem_recomendacao_event_type_label_and_badge() -> None:
+    """Slice 001 (sem-recomendacao-por-grupo, R3): novo tipo registrado com rótulo e badge."""
+    assert CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO.value == "procedure_sem_recomendacao"
+    assert (
+        event_label(CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO)
+        == "Sem recomendação aberta no grupo"
+    )
+    assert CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO in EVENT_BADGE_CSS
+
+
+def test_event_detail_lines_sem_recomendacao_and_applied_outcomes() -> None:
+    """Slice 004 R4: trilha legível para CASE_PROCEDURE_SEM_RECOMENDACAO e APPLIED com/sem outcome."""
+    from types import SimpleNamespace
+
+    sem_confirmed = SimpleNamespace(
+        event_type=CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO,
+        payload={
+            "declared_group": "neurointervencao",
+            "trigger": "confirmed",
+            "detected": ["cat_cardiaco"],
+        },
+    )
+    assert event_detail_lines(sem_confirmed) == [  # type: ignore[arg-type]
+        "Sem recomendação aberta em Neurointervenção (após confirmação do NIR). "
+        "Detectados: Cateterismo cardíaco."
+    ]
+
+    sem_entry_empty = SimpleNamespace(
+        event_type=CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO,
+        payload={
+            "declared_group": "radiointervencao",
+            "trigger": "entry_catch_all",
+            "detected": [],
+        },
+    )
+    assert event_detail_lines(sem_entry_empty) == [  # type: ignore[arg-type]
+        "Sem recomendação aberta em Radiointervenção (entrada sem exame catalogado). "
+        "Nenhum procedimento detectado."
+    ]
+
+    applied_sem = SimpleNamespace(
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED,
+        payload={
+            "outcome": "sem_recomendacao",
+            "confirmed_group": "neurointervencao",
+            "effective_procedures": ["nao_catalogado"],
+            "automatic_procedures": ["cat_cardiaco"],
+            "ignored_procedures": ["cat_cardiaco"],
+        },
+    )
+    assert event_detail_lines(applied_sem) == [  # type: ignore[arg-type]
+        "Sem recomendação em Neurointervenção: nenhum exame do grupo detectado na nova extração. "
+        "Ignorados: Cateterismo cardíaco.",
+        "Detecção automática registrada: Cateterismo cardíaco.",
+    ]
+
+    applied_recommend_ignored = SimpleNamespace(
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED,
+        payload={
+            "outcome": "recommend",
+            "confirmed_group": "cardiologia",
+            "effective_procedures": ["cat_cardiaco"],
+            "automatic_procedures": ["cat_cardiaco", "art_perif"],
+            "ignored_procedures": ["art_perif"],
+        },
+    )
+    assert event_detail_lines(applied_recommend_ignored) == [  # type: ignore[arg-type]
+        "Conjunto em análise: Cateterismo cardíaco. Ignorados (fora do grupo): Arteriografia periférica.",
+        "Detecção automática registrada: Arteriografia periférica + Cateterismo cardíaco.",
+    ]
+
+    applied_historical = SimpleNamespace(
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED,
+        payload={
+            "effective_procedures": ["cat_cardiaco"],
+            "automatic_procedures": ["cat_cardiaco"],
+            "fallback_catch_all": True,
+        },
+    )
+    assert event_detail_lines(applied_historical) == [  # type: ignore[arg-type]
+        "Conjunto em análise: Cateterismo cardíaco.",
+        "Detecção automática registrada: Cateterismo cardíaco.",
+    ]

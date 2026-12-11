@@ -1042,3 +1042,29 @@ def test_duplicate_occurrence_number_suffix_across_creators(
     assert f"Nº de ocorrência: <strong>5040778 · {foreign.short_id}</strong>" in _card_slice(
         body, foreign.case_id
     )
+
+
+@pytest.mark.django_db
+def test_my_cases_displays_sem_recomendacao_display_label(
+    client: Client,
+    nir_user: User,
+    pdf_factory: Callable[..., SimpleUploadedFile],
+) -> None:
+    """Slice 004 R1/R2: Casos em Processamento exibe 'Sem recomendação — <rótulo>'."""
+    from apps.cases.models import CaseProcedure, DetectionStatus
+
+    case = _create_case(nir_user, pdf_factory)
+    Case.objects.filter(pk=case.pk).update(declared_group="neurointervencao")
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Embolização esplênica",
+        declared_by_nir=True,
+        detection_status=DetectionStatus.NOT_DETECTED,
+    )
+
+    client.force_login(nir_user)
+    body = client.get(reverse("intake:my_cases")).content.decode()
+    card = _card_slice(body, case.case_id)
+    assert "Neurointervenção" in card
+    assert "Sem recomendação — Embolização esplênica" in card

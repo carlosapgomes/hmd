@@ -296,3 +296,61 @@ def test_doctor_counters_follow_many_to_many_routing() -> None:
     )
     assert queue_counters(_request_for(neuro_doc, "doctor"))["doctor_pending_count"] == 1  # type: ignore[arg-type]
     assert queue_counters(_request_for(angio_doc, "doctor"))["doctor_pending_count"] == 1  # type: ignore[arg-type]
+
+
+@pytest.mark.django_db
+def test_doctor_counters_route_sem_recomendacao_by_declared_group() -> None:
+    """Slice 003 R2: contadores de pendentes e decididos hoje seguem o grupo para nao_catalogado."""
+    creator = _create_user("cnt-grp-nir", ("nir",))
+    neuro_doc = _create_user("cnt-grp-neuro", ("doctor",))
+    _assign_specialties(neuro_doc, ("neuro",))
+    radio_doc = _create_user("cnt-grp-radio", ("doctor",))
+    _assign_specialties(radio_doc, ("radio",))
+
+    neuro_pending = Case.objects.create(
+        created_by=creator,
+        status=CaseStatus.AWAITING_DOCTOR,
+        declared_group="neurointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=neuro_pending, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+
+    radio_pending = Case.objects.create(
+        created_by=creator,
+        status=CaseStatus.AWAITING_DOCTOR,
+        declared_group="radiointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=radio_pending, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+
+    legacy_pending = Case.objects.create(
+        created_by=creator,
+        status=CaseStatus.AWAITING_DOCTOR,
+        declared_group="",
+    )
+    CaseProcedure.objects.create(
+        case=legacy_pending, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+
+    neuro_decided = Case.objects.create(
+        created_by=creator,
+        status=CaseStatus.SCHEDULER_REQUESTED,
+        declared_group="neurointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=neuro_decided, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+    Case.objects.filter(pk=neuro_decided.pk).update(
+        doctor_decided_at=timezone.now(), doctor_decided_by=neuro_doc
+    )
+
+    assert queue_counters(_request_for(neuro_doc, "doctor")) == {  # type: ignore[arg-type]
+        "doctor_pending_count": 1,
+        "doctor_decided_count": 1,
+    }
+    assert queue_counters(_request_for(radio_doc, "doctor")) == {  # type: ignore[arg-type]
+        "doctor_pending_count": 2,
+        "doctor_decided_count": 0,
+    }

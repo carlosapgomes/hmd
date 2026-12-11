@@ -99,3 +99,76 @@ def test_doctor_access_generalist_admin_and_fail_closed(
     assert nir_access.allowed_types == frozenset()
     assert nir_access.filterable == ()
     assert can_access_case(nir, uncataloged_case, active_role="nir") is False
+
+
+@pytest.mark.django_db
+def test_doctor_access_routes_uncataloged_by_declared_group_and_keeps_legacy(
+    nir_user: User,
+    user_factory: Callable[..., User],
+    assign_specialties: Callable[[User, Sequence[str]], None],
+) -> None:
+    """Slice 003 R1: nao_catalogado em caso com grupo segue especialidades do grupo; legado segue M:N."""
+    from apps.doctor.access import cases_for_specialties_q
+
+    neuro_uncat = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        declared_group="neurointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=neuro_uncat, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+
+    radio_uncat = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        declared_group="radiointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=radio_uncat, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+
+    legacy_uncat = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.AWAITING_DOCTOR,
+        declared_group="",
+    )
+    CaseProcedure.objects.create(
+        case=legacy_uncat, procedure_type="nao_catalogado", declared_by_nir=True
+    )
+
+    doc_neuro = user_factory("acc-grp-neuro", ("doctor",))
+    assign_specialties(doc_neuro, ("neuro",))
+    doc_radio = user_factory("acc-grp-radio", ("doctor",))
+    assign_specialties(doc_radio, ("radio",))
+    generalist = user_factory("acc-grp-geral", ("doctor",))
+    admin = user_factory("acc-grp-admin", ("admin",))
+    nir = user_factory("acc-grp-nir", ("nir",))
+
+    assert can_access_case(doc_neuro, neuro_uncat, active_role="doctor") is True
+    assert can_access_case(doc_neuro, radio_uncat, active_role="doctor") is False
+    assert can_access_case(doc_neuro, legacy_uncat, active_role="doctor") is False
+
+    assert can_access_case(doc_radio, neuro_uncat, active_role="doctor") is False
+    assert can_access_case(doc_radio, radio_uncat, active_role="doctor") is True
+    assert can_access_case(doc_radio, legacy_uncat, active_role="doctor") is True
+
+    neuro_access = DoctorAccess(doc_neuro, active_role="doctor")
+    radio_access = DoctorAccess(doc_radio, active_role="doctor")
+    assert neuro_access.allows_case(("nao_catalogado",), "neurointervencao") is True
+    assert neuro_access.allows_case(("nao_catalogado",), "radiointervencao") is False
+    assert radio_access.allows_case(("nao_catalogado",), "neurointervencao") is False
+    assert radio_access.allows_case(("nao_catalogado",), "") is True
+
+    assert DoctorAccess(generalist, active_role="doctor").access_q() is None
+    assert DoctorAccess(admin, active_role="admin").access_q() is None
+    assert Case.objects.filter(DoctorAccess(nir, active_role="nir").access_q()).count() == 0
+
+    neuro_ids = set(
+        Case.objects.filter(cases_for_specialties_q(("neuro",))).values_list("pk", flat=True)
+    )
+    radio_ids = set(
+        Case.objects.filter(cases_for_specialties_q(("radio",))).values_list("pk", flat=True)
+    )
+    assert neuro_ids == {neuro_uncat.pk}
+    assert radio_ids == {radio_uncat.pk, legacy_uncat.pk}

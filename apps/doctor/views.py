@@ -433,7 +433,7 @@ def _queue_item(
 
     Os tipos saem das rows já pré-carregadas (``prefetch_related``),
     declaradas pelo NIR, na ordem canônica do catálogo; cada tipo leva o label
-    seguro (``safe_procedure_label`` com ``custom_label``) e as especialidades
+    de exibição (``display_procedure_label`` com ``custom_label``) e as especialidades
     do roteamento M:N vigente (ou do grupo quando ``nao_catalogado`` em caso
     com grupo). OLI-003 D8: cada tipo leva também a disposição e o instante da
     decisão da própria row.

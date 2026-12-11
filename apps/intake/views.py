@@ -40,6 +40,7 @@ destaque na thread); ``case_ack`` (POST novo) confirma o recebimento no estado
 import logging
 import uuid
 from collections import Counter
+from collections.abc import Iterable
 from typing import cast
 from urllib.parse import urlencode
 
@@ -244,6 +245,16 @@ def _my_cases_procedure_labels(case: Case) -> list[str]:
     return [display_procedure_label(row.procedure_type, row.custom_label) for row in ordered]
 
 
+def _ordered_procedure_types(procedure_types: Iterable[str]) -> list[str]:
+    """Ordem canônica do catálogo com tipos fora do catálogo (incl. ``nao_catalogado``) ao fim."""
+    present = set(procedure_types)
+    ordered = [
+        procedure_type for procedure_type in _PROCEDURE_LABELS_BY_TYPE if procedure_type in present
+    ]
+    ordered.extend(sorted(present - set(_PROCEDURE_LABELS_BY_TYPE)))
+    return ordered
+
+
 def _procedure_rows(case: Case) -> list[dict[str, object]]:
     """Rows de procedimento do caso: origem + detecção (D1/D2 do change
     ``detected-procedures-visible``).
@@ -255,12 +266,7 @@ def _procedure_rows(case: Case) -> list[dict[str, object]]:
     a origem. Ordem canônica do catálogo; tipo fora do catálogo ao fim.
     """
     rows_by_type = {row.procedure_type: row for row in case.procedures.all()}
-    ordered_types = [
-        procedure_type
-        for procedure_type in _PROCEDURE_LABELS_BY_TYPE
-        if procedure_type in rows_by_type
-    ]
-    ordered_types.extend(sorted(set(rows_by_type) - set(_PROCEDURE_LABELS_BY_TYPE)))
+    ordered_types = _ordered_procedure_types(rows_by_type)
     return [
         {
             "label": display_procedure_label(
@@ -311,9 +317,9 @@ def _procedure_decisions(case: Case) -> list[dict[str, str]]:
     """
     rows_by_type = {row.procedure_type: row for row in case.procedures.all()}
     decisions: list[dict[str, str]] = []
-    for procedure_type, label in _PROCEDURE_LABELS_BY_TYPE.items():
-        row = rows_by_type.get(procedure_type)
-        if row is None or row.doctor_disposition not in _DECIDED_DISPOSITIONS:
+    for procedure_type in _ordered_procedure_types(rows_by_type):
+        row = rows_by_type[procedure_type]
+        if row.doctor_disposition not in _DECIDED_DISPOSITIONS:
             continue
         disposition = row.doctor_disposition
         decisions.append(

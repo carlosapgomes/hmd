@@ -498,3 +498,55 @@ def test_notice_renders_sem_recomendacao_outcome_and_ignored_and_preserves_histo
     assert historical_notice is not None
     assert historical_notice["ignored"] == ()
     assert historical_notice["outcome"] == ""
+
+
+@pytest.mark.django_db
+def test_notice_renders_recommend_outcome_with_ignored_procedures(
+    client: Client, nir_user: User, doctor_user: User
+) -> None:
+    """Slice 004 P2: aviso exibe ignorados em outcome='recommend' sem texto de sem_recomendacao."""
+    from apps.cases.procedure_review import build_doctor_confirmation_notice
+
+    case = _make_marked_case(nir_user, declared=DECLARED_A)
+    Case.objects.filter(pk=case.pk).update(declared_group="cardiologia")
+    review = latest_review_event(case)
+    assert review is not None
+    conf = CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
+        actor=nir_user,
+        actor_role=NIR_ROLE,
+        payload={
+            "confirmed_group": "cardiologia",
+            "previous_declared_group": "cardiologia",
+            "selection_changed": False,
+            "review_event_id": review.pk,
+            "justification": "Mantido grupo cardiologia.",
+        },
+    )
+    CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_APPLIED,
+        actor=nir_user,
+        actor_role=NIR_ROLE,
+        payload={
+            "confirmation_event_id": conf.pk,
+            "outcome": "recommend",
+            "confirmed_group": "cardiologia",
+            "effective_procedures": ["cat_cardiaco"],
+            "automatic_procedures": ["cat_cardiaco", "art_perif"],
+            "ignored_procedures": ["art_perif"],
+        },
+    )
+
+    notice = build_doctor_confirmation_notice(case)
+    assert notice is not None
+    assert notice["outcome"] == "recommend"
+    assert notice["ignored"] == ("Arteriografia periférica",)
+    assert notice["sem_recomendacao_text"] == ""
+
+    _login(client, doctor_user, DOCTOR_ROLE)
+    body = client.get(reverse("doctor:case_detail", args=[case.case_id])).content.decode()
+    assert "Ignorados (fora do grupo confirmado):" in body
+    assert "Arteriografia periférica" in body
+    assert "nenhum exame do grupo confirmado foi detectado" not in body

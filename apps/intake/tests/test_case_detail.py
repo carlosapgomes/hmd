@@ -430,3 +430,33 @@ def test_nir_case_detail_displays_sem_recomendacao_display_label(
     body = client.get(reverse("intake:case_detail", args=[case.case_id])).content.decode()
     assert "Neurointervenção" in body
     assert "Sem recomendação — Cateterismo cardíaco" in body
+
+
+@pytest.mark.django_db
+def test_nir_case_detail_displays_resultado_card_for_decided_nao_catalogado(
+    client: Client, nir_user: User
+) -> None:
+    """Slice 004 P1: detalhe do NIR exibe card Resultado e Confirmar recebimento para nao_catalogado."""
+    from apps.cases.models import CaseProcedure, DetectionStatus, DoctorDisposition
+
+    case = Case.objects.create(
+        created_by=nir_user,
+        status=CaseStatus.FINAL_REPLY_POSTED,
+        patient_name="Paciente Resultado Sem Rec",
+        agency_record_number="NIR-SR-2",
+        declared_group="neurointervencao",
+    )
+    CaseProcedure.objects.create(
+        case=case,
+        procedure_type="nao_catalogado",
+        custom_label="Embolização esplênica",
+        declared_by_nir=True,
+        detection_status=DetectionStatus.NOT_DETECTED,
+        doctor_disposition=DoctorDisposition.APPROVED,
+    )
+
+    client.force_login(nir_user)
+    body = client.get(reverse("intake:case_detail", args=[case.case_id])).content.decode()
+    assert "Resultado" in body
+    assert "Confirmar recebimento" in body
+    assert "Sem recomendação — Embolização esplênica" in body

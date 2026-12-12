@@ -42,7 +42,9 @@ def _generate_valid_cns(seed: int) -> str:
         digits = [rng.randrange(10) for _ in range(15)]
         if len(set(digits)) == 1:
             continue
-        weighted_sum = sum(digit * weight for digit, weight in zip(digits, range(15, 0, -1)))
+        weighted_sum = sum(
+            digit * weight for digit, weight in zip(digits, range(15, 0, -1), strict=True)
+        )
         if weighted_sum % 11 == 0:
             return "".join(str(digit) for digit in digits)
 

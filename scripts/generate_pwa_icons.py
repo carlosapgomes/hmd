@@ -110,7 +110,7 @@ def render_icon_png(size: int, *, maskable: bool) -> bytes:
         text_cx = size / 2 + spacing * TEXT_CX_OFFSET_RATIO
         cursor = text_cx - total / 2
         baseline = size / 2 + (size * BASELINE_RATIO - size / 2) * content_ratio
-        for char, advance in zip(TEXT, advances):
+        for char, advance in zip(TEXT, advances, strict=True):
             page.insert_text(
                 pymupdf.Point(cursor, baseline),  # type: ignore[no-untyped-call]
                 char,

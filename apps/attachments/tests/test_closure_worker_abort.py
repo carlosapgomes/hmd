@@ -542,20 +542,37 @@ class TestMultipageCloseAbortsRemainingPages(TransactionTestCase):
                     transcribe_calls: list[bytes] = []
                     committed_statuses: list[str] = []
 
-                    def _transcribe_closing_on_first(image_bytes: bytes, content_type: str) -> str:
-                        del content_type
-                        transcribe_calls.append(image_bytes)
-                        if len(transcribe_calls) == 1:
-                            _close_with_expired_worker_lease(case, user=manager)
-                            committed_statuses.append(_independent_status(case_id))
-                        return f"transcrição fake ({len(transcribe_calls)})"
+                    def _make_transcribe(
+                        calls: list[bytes],
+                        statuses: list[str],
+                        target_case: Case,
+                        actor: User,
+                        target_case_id: Any,
+                    ) -> Callable[[bytes, str], str]:
+                        def _fn(image_bytes: bytes, content_type: str) -> str:
+                            del content_type
+                            calls.append(image_bytes)
+                            if len(calls) == 1:
+                                _close_with_expired_worker_lease(target_case, user=actor)
+                                statuses.append(_independent_status(target_case_id))
+                            return f"transcrição fake ({len(calls)})"
+
+                        return _fn
+
+                    transcribe_stub = _make_transcribe(
+                        transcribe_calls,
+                        committed_statuses,
+                        case,
+                        manager,
+                        case_id,
+                    )
 
                     with (
                         override_settings(CASE_CLOSURE_MINIMIZATION_ENABLED=minimization),
                         patch("apps.attachments.vision.ensure_vision_ready", lambda: None),
                         patch(
                             "apps.attachments.vision.transcribe_image",
-                            _transcribe_closing_on_first,
+                            transcribe_stub,
                         ),
                     ):
                         process_case_attachments(case_id)

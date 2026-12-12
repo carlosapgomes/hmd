@@ -59,7 +59,9 @@ def valid_cns(value: str) -> bool:
     digits = only_digits(value)
     if len(digits) != 15 or digits == digits[0] * 15:
         return False
-    weighted_sum = sum(int(digit) * weight for digit, weight in zip(digits, range(15, 0, -1)))
+    weighted_sum = sum(
+        int(digit) * weight for digit, weight in zip(digits, range(15, 0, -1), strict=True)
+    )
     return weighted_sum % 11 == 0
 
 

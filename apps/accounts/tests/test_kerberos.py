@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+from collections.abc import Sequence
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -333,10 +334,10 @@ class TestValidateWithFailover:
     """R4: percorre AD_DCS na ordem; avanço somente em transporte."""
 
     def _validate(
-        self, factory: FakeFactory, dcs: list[str] = [DC_ONE, DC_TWO]
+        self, factory: FakeFactory, dcs: Sequence[str] = (DC_ONE, DC_TWO)
     ) -> KerberosAuthResult:
         with override_settings(
-            AD_DCS=dcs,
+            AD_DCS=list(dcs),
             AD_KDC_TIMEOUT=3,
             KERBEROS_CLIENT_FACTORY=factory,
         ):

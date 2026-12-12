@@ -255,8 +255,6 @@ def test_switch_journey_reroutes_subtype_and_keeps_contradiction(
 
     from apps.doctor.access import can_access_case
 
-    for specialty in DoctorSpecialty.objects.filter(name="radio"):
-        pass
     doctor_user.specialties.set(DoctorSpecialty.objects.filter(name="radio"))
     assert can_access_case(doctor_user, case, active_role=DOCTOR_ROLE) is True
     doctor_user.specialties.set(DoctorSpecialty.objects.filter(name="cardio"))

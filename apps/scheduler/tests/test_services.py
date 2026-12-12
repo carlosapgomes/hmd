@@ -308,7 +308,7 @@ def test_confirm_naive_datetime_rejected(scheduler_user: User) -> None:
     """R2/R3: data/hora naive (sem fuso) → erro nomeado, sem escrita."""
     case = _case_in_state("SCHEDULER_REQUESTED", created_by=scheduler_user)
     events_before = case.events.count()
-    naive_datetime = datetime.now() + timedelta(days=1)
+    naive_datetime = datetime.now() + timedelta(days=1)  # noqa: DTZ005
 
     with pytest.raises(ValueError, match="aware"):
         confirm_case_scheduling(

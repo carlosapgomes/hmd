@@ -46,6 +46,7 @@ dev = [
     "ruff",
     "mypy",
     "django-stubs",
+    "import-linter>=2.17",
 ]
 
 [tool.ruff]
@@ -54,8 +55,24 @@ line-length = 100
 exclude = ["migrations", ".pi"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "N", "W", "UP"]
-ignore = ["E501"]  # line length handled by the formatter
+select = ["E", "F", "I", "N", "W", "UP", "B", "DJ", "DTZ", "TID"]
+ignore = [
+    "E501",   # line length handled by ruff format
+    "B009",   # intentional getattr() with constant for mypy strict attributes
+    "B010",   # intentional setattr() with constant for mypy strict/frozen tests
+    "DJ001",  # nullable CharField with choices used intentionally (transport_type, patient_match)
+    "DJ012",  # style-only model body ordering
+]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/*.py" = ["DTZ001"]  # tests idiomatically pass naive datetime() to timezone.make_aware()
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"datetime.date.today".msg = "Use django.utils.timezone.localdate() — UTC/localdate diverge entre 21:00 e 00:00 (-03)."
+"datetime.datetime.utcnow".msg = "Use django.utils.timezone.now() (aware)."
+"datetime.datetime.utcfromtimestamp".msg = "Use datetime.fromtimestamp(..., tz=datetime.UTC)."
+"django.contrib.auth.views.PasswordChangeView".msg = "Troca de senha no app é proibida (ADR-0011)."
+"django.contrib.auth.forms.PasswordChangeForm".msg = "Troca de senha no app é proibida (ADR-0011)."
 
 [tool.ruff.lint.isort]
 known-first-party = ["config", "apps"]
@@ -104,6 +121,110 @@ ignore_missing_imports = true
 
 [tool.django-stubs]
 django_settings_module = "config.settings.test"
+
+[tool.importlinter]
+root_packages = ["apps", "config"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Core cases must not depend on role UI, attachments, or LLM prompt apps"
+type = "forbidden"
+source_modules = ["apps.cases"]
+forbidden_modules = [
+    "apps.doctor",
+    "apps.scheduler",
+    "apps.intake",
+    "apps.dashboard",
+    "apps.attachments",
+    "apps.llm",
+]
+ignore_imports = ["apps.cases.tests.** -> **"]
+
+[[tool.importlinter.contracts]]
+name = "Anonymization must stay isolated from LLM pipeline and UI apps"
+type = "forbidden"
+source_modules = ["apps.anonymization"]
+forbidden_modules = [
+    "apps.pipeline",
+    "apps.llm",
+    "apps.doctor",
+    "apps.scheduler",
+    "apps.dashboard",
+    "apps.attachments",
+    "openai",
+]
+ignore_imports = ["apps.anonymization.tests.** -> **"]
+
+[[tool.importlinter.contracts]]
+name = "Pipeline and LLM prompt catalog must not depend on role UI apps"
+type = "forbidden"
+source_modules = ["apps.pipeline", "apps.llm"]
+forbidden_modules = [
+    "apps.doctor",
+    "apps.scheduler",
+    "apps.intake",
+    "apps.dashboard",
+]
+ignore_imports = [
+    "apps.pipeline.tests.** -> **",
+    "apps.llm.tests.** -> **",
+    # Débito arquitetural conhecido: deterministic.py importa helper de pdf_utils;
+    # remover esta exceção quando o helper for extraído para apps.cases ou módulo compartilhado.
+    "apps.anonymization.deterministic -> apps.intake.pdf_utils",
+]
+
+[[tool.importlinter.contracts]]
+name = "Role UI apps remain mutually independent"
+type = "independence"
+modules = [
+    "apps.doctor",
+    "apps.scheduler",
+    "apps.intake",
+    "apps.dashboard",
+]
+ignore_imports = [
+    "apps.doctor.tests.** -> **",
+    "apps.scheduler.tests.** -> **",
+    "apps.intake.tests.** -> **",
+    "apps.dashboard.tests.** -> **",
+    "apps.anonymization.deterministic -> apps.intake.pdf_utils",
+]
+
+[[tool.importlinter.contracts]]
+name = "Presidio stays directly encapsulated inside anonymization"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "apps.accounts",
+    "apps.cases",
+    "apps.intake",
+    "apps.pipeline",
+    "apps.llm",
+    "apps.attachments",
+    "apps.doctor",
+    "apps.scheduler",
+    "apps.dashboard",
+]
+forbidden_modules = [
+    "presidio_analyzer",
+    "presidio_anonymizer",
+]
+
+[[tool.importlinter.contracts]]
+name = "OpenAI SDK stays directly encapsulated inside pipeline and attachments"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "apps.accounts",
+    "apps.cases",
+    "apps.intake",
+    "apps.anonymization",
+    "apps.llm",
+    "apps.doctor",
+    "apps.scheduler",
+    "apps.dashboard",
+]
+forbidden_modules = ["openai"]
 
 [tool.uv.sources]
 # Modelo spaCy pt-BR travado por URL do release (design D1/R1): baixado no

@@ -4,6 +4,31 @@ Formato: versões com resumo por change (Keep a Changelog adaptado ao workflow
 OpenSpec — cada change tem proposal/design/slices/specs arquivados em
 `openspec/changes/archive/`).
 
+## [0.1.35] — 2026-12-22
+
+**Extração demográfica e anonimização do nome sem `Raça/Cor` ou `Sexo` no
+cabeçalho CER/SESAB** (`1c171b7`) e migração do workflow para
+`openspec-flow` (`6d00584`). Suíte 3042 → **3066** (+24 testes). **SEM
+migrations, SEM seeds** (deploy direto de imagem: `pull` + `--profile
+workers up -d`; rollback direto para `v0.1.34`).
+
+- **Extração demográfica (`apps/intake/pdf_utils.py`)**:
+  `DEMOGRAPHICS_LINE_PATTERN` passa a tratar `Raça/Cor` como opcional
+  (somente quando ausente da linha — valores fora do enum IBGE continuam
+  sendo rejeitados), aceita variações usuais de unidade de idade (`a.`,
+  `a`, `ano`, `anos`) e sexo `Ignorado`/`Não informado`, e aceita linhas
+  sem `Sexo` quando imediatamente seguidas de `Paciente:` sozinha e com
+  prefixo plausível antes de `- Idade:` (preservando a guarda contra
+  menções clínicas isoladas de idade).
+- **Anonimização determinística (`apps/anonymization/deterministic.py`)**:
+  `_patient_name_from_header_anchor` extrai o nome da linha anterior a
+  `Paciente:` tanto quando `Raça/Cor` está ausente quanto via fallback
+  seguro estilo `ats-web` (corte de `- Idade\b.*$` e validação de nome
+  plausível sem dígitos, `:`, caracteres não nominais ou prefixos de
+  rótulos conhecidos do cabeçalho CER/SESAB).
+- **Workflow e qualidade (`6d00584`)**: migração para `openspec-flow`,
+  `PROJECT_CONTEXT.md` enxuto, `ruff` e `import-linter`.
+
 ## [0.1.34] — 2026-12-11
 
 **«Sem recomendação» dentro do grupo confirmado e guarda de completude

@@ -121,6 +121,38 @@ def test_patient_name_value_until_next_field() -> None:
     )
 
 
+def test_patient_name_stops_at_inline_column_or_label() -> None:
+    """R3: prontuário tabular — campo inline na mesma linha é cortado."""
+    assert (
+        extract_patient_name(
+            "Paciente: MARIA DA SILVA SOUZA          Prontuário: 999999\n"
+            "Data Nasc: 12/03/1960\n"
+            "Sexo: Feminino"
+        )
+        == "MARIA DA SILVA SOUZA"
+    )
+    assert extract_patient_name("Paciente: MARIA DA SILVA - Idade: 65a") == "MARIA DA SILVA"
+    assert extract_patient_name("Paciente: MARIA DA SILVA Prontuário: 12345") == "MARIA DA SILVA"
+    assert extract_patient_name("Paciente: MARIA DA SILVA   123456") == "MARIA DA SILVA"
+
+
+def test_patient_name_stops_at_non_sesab_next_line_and_blank_line() -> None:
+    """R3: rótulo não-SESAB ou linha em branco encerra captura do nome."""
+    assert (
+        extract_patient_name(
+            "Paciente: MARIA DA SILVA SOUZA\n"
+            "Data Nasc: 12/03/1960\n"
+            "Dt. Entrada: 20/11/2026\n"
+            "Telefone: (73)99999-0000"
+        )
+        == "MARIA DA SILVA SOUZA"
+    )
+    assert (
+        extract_patient_name("Paciente: MARIA DA SILVA\n\nEvolucao medica sem pontuacao")
+        == "MARIA DA SILVA"
+    )
+
+
 def test_patient_name_absent() -> None:
     """R3: nenhum rótulo de nome → None (prosa com a palavra não é campo)."""
     text = (

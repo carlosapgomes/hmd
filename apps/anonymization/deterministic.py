@@ -58,6 +58,15 @@ _PATIENT_NAME_FIELD_PATTERN = re.compile(
     r"^\s*(?:Nome\s+do\s+Paciente|Paciente|Nome)\s*:\s*",
     flags=re.IGNORECASE,
 )
+_INLINE_COLUMN_FIELD_PATTERN = re.compile(r"(?:\t|\s{2,})(?:[^:\n]+:.*|\S*\d.*)$")
+_INLINE_DASH_FIELD_PATTERN = re.compile(r"\s*[-–—|]\s*(?:[^:\n]*:.*|.*\d.*)$")
+_INLINE_KNOWN_LABEL_PATTERN = re.compile(
+    r"\s+(?:data\s+(?:de\s+)?nasc(?:imento|\.)?|dt\.?\s*\w+|prontu[aá]rio|atendimento|"
+    r"registro|idade|sexo|cns|cpf|rg|telefone|leito|unidade|conv[eê]nio|m[eé]dico|"
+    r"crm|nascimento|nome\s+social)\s*:.*$",
+    flags=re.IGNORECASE,
+)
+_INLINE_COLON_TAIL_PATTERN = re.compile(r"(?:^|\s+)\S+:\s*.*$")
 
 # Rótulos de nascimento (R4); o rótulo pode aparecer no meio da linha (a data
 # é curta e logo após o rótulo).
@@ -449,16 +458,57 @@ def _digit_runs_with_count(text: str, count: int) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+def _strip_inline_field_tail(text: str) -> tuple[str, bool]:
+    """Remove campos tabulares/rótulos inline à direita do nome na mesma linha."""
+    cleaned = text
+    stripped_inline = False
+    for pattern in (
+        _INLINE_COLUMN_FIELD_PATTERN,
+        _INLINE_DASH_FIELD_PATTERN,
+        _INLINE_KNOWN_LABEL_PATTERN,
+    ):
+        updated = pattern.sub("", cleaned)
+        if updated != cleaned:
+            stripped_inline = True
+            cleaned = updated
+    if ":" in cleaned:
+        updated = _INLINE_COLON_TAIL_PATTERN.sub("", cleaned)
+        if updated != cleaned:
+            stripped_inline = True
+            cleaned = updated
+    return cleaned.strip().rstrip("-–—|").strip(), stripped_inline
+
+
+def _is_name_continuation_line(line: str) -> bool:
+    """True apenas para linha de continuação plausível de nome próprio."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _starts_field(line):
+        return False
+    if ":" in stripped:
+        return False
+    if any(ch.isdigit() for ch in stripped):
+        return False
+    if _NON_NAME_CHARS_PATTERN.search(stripped) is not None:
+        return False
+    return any(ch.isalpha() for ch in stripped)
+
+
 def _capture_field_value(lines: list[str], label_index: int, value_start: int) -> str | None:
     """Valor do campo a partir de ``value_start`` até a quebra do campo seguinte."""
     parts: list[str] = []
-    remainder = lines[label_index][value_start:].strip()
+    remainder, had_inline_field = _strip_inline_field_tail(lines[label_index][value_start:].strip())
     if remainder:
         parts.append(remainder)
-    for line in lines[label_index + 1 :]:
-        if _starts_field(line):
-            break
-        if line.strip():
+    if not had_inline_field:
+        for line in lines[label_index + 1 :]:
+            if not line.strip():
+                if parts:
+                    break
+                continue
+            if not _is_name_continuation_line(line):
+                break
             parts.append(line.strip())
     if not parts:
         return None

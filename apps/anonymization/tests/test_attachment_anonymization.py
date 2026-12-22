@@ -200,3 +200,41 @@ def test_case_map_untouched(
     case.refresh_from_db()
     assert case.pseudonym_map == _CASE_MAP
     assert case.anonymized_text == "relatório do caso (não pode mudar)"
+
+
+def test_tabular_attachment_header_preserves_seeded_patient_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressão: prontuário tabular com campo inline e `Data Nasc:` na linha
+    seguinte não sobre-captura o nome nem descarta o token semeado do caso."""
+    text = (
+        "Paciente: Maria da Silva          Prontuário: 12345\n"
+        "Data Nasc: 12/03/1960   Atendimento: 67890\n"
+        "Sexo: Feminino\n"
+    )
+    _stub_engine(monkeypatch, [])
+
+    result = anonymize_text(text, seed_map=_CASE_MAP)
+
+    assert "<PESSOA_2>" in result.anonymized_text
+    assert "<PESSOA_3>" not in result.anonymized_text
+    assert "Maria da Silva" not in result.anonymized_text
+    assert set(result.pseudonym_map) == {"<PESSOA_2>"}
+    assert result.pseudonym_map["<PESSOA_2>"]["value"] == "Maria da Silva"
+
+
+def test_superset_patient_name_gets_distinct_token_without_partial_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Superconjunto de nome do caso (outro paciente) recebe token distinto
+    sem vazar sobrenome parcial em claro."""
+    text = "Paciente: Maria da Silva Ferreira\nData Nasc: 12/03/1960\n"
+    _stub_engine(monkeypatch, [])
+
+    result = anonymize_text(text, seed_map=_CASE_MAP)
+
+    assert "<PESSOA_3>" in result.anonymized_text
+    assert "<PESSOA_2>" not in result.anonymized_text
+    assert "Ferreira" not in result.anonymized_text
+    assert set(result.pseudonym_map) == {"<PESSOA_3>"}
+    assert result.pseudonym_map["<PESSOA_3>"]["value"] == "Maria da Silva Ferreira"

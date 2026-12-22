@@ -285,9 +285,51 @@ def test_patient_name_orphan_clinical_demographics_not_captured() -> None:
     assert extract_patient_name(text) is None
 
 
-def test_patient_name_anchor_requires_race_marker_same_line() -> None:
-    """R1 adversarial: Idade+Sexo sem Raça/Cor na mesma linha → None."""
-    text = "ANTONIO CARLOS PEREIRA LIMA - Idade: 79a. - Sexo: F\nPaciente:\n"
+def test_patient_name_anchor_without_race_marker_same_line() -> None:
+    """Regressão CER/SESAB: Idade+Sexo sem Raça/Cor na mesma linha extrai nome."""
+    text = "ANTONIO CARLOS PEREIRA LIMA - Idade: 73a.  - Sexo Masculino\nPaciente:\nAbertura:\n"
+
+    assert extract_patient_name(text) == "ANTONIO CARLOS PEREIRA LIMA"
+
+
+def test_patient_name_anchor_without_gender_and_race() -> None:
+    """Regressão CER/SESAB: sem Sexo e sem Raça/Cor antes de ``Paciente:``."""
+    text = "ANTONIO CARLOS PEREIRA LIMA - Idade: 73a.\nPaciente:\nAbertura:\n"
+
+    assert extract_patient_name(text) == "ANTONIO CARLOS PEREIRA LIMA"
+
+
+@pytest.mark.parametrize(
+    "name_line",
+    [
+        "MARIA HELENA DA SILVA",
+        "HORACIO DA SILVA",
+    ],
+)
+def test_patient_name_anchor_name_alone_before_paciente(name_line: str) -> None:
+    """Fallback estilo ats-web: nome plausível sozinho antes de ``Paciente:``."""
+    text = f"{name_line}\nPaciente:\nAbertura:\n"
+
+    assert extract_patient_name(text) == name_line
+
+
+@pytest.mark.parametrize(
+    "header_line",
+    [
+        "RELATÓRIO DE OCORRÊNCIAS",
+        "Governo do Estado da Bahia",
+        "Secretaria da Saúde do Estado",
+        "Central Estadual de Regulação",
+        "Unid. Origem",
+        "CNS: 123456789012345",
+        "Abertura",
+        "Código",
+        "5040778",
+    ],
+)
+def test_patient_name_anchor_rejects_known_header_labels_before_paciente(header_line: str) -> None:
+    """Teste negativo: rótulos de cabeçalho antes de ``Paciente:`` não viram nome."""
+    text = f"{header_line}\nPaciente:\nAbertura:\n"
 
     assert extract_patient_name(text) is None
 

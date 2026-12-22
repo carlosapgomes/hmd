@@ -285,6 +285,89 @@ def test_extracts_demographics_real_variant_masculino() -> None:
     assert metadata.race == "Branca"
 
 
+def test_extracts_demographics_without_race() -> None:
+    """Regressão CER/SESAB: ``Raça/Cor`` omitido não invalida idade nem sexo."""
+    text = "FULANO DE TAL SILVA - Idade: 73a.  - Sexo Masculino\nPaciente:\nAbertura:\n"
+
+    metadata = extract_header_metadata(text)
+
+    assert metadata.age == 73
+    assert metadata.gender == "M"
+    assert metadata.race is None
+
+
+def test_extracts_demographics_without_gender_and_race_when_followed_by_paciente() -> None:
+    """Regressão CER/SESAB: sem ``Sexo`` e sem ``Raça/Cor`` antes de ``Paciente:``."""
+    text = "FULANO DE TAL SILVA - Idade: 73a.\nPaciente:\nAbertura:\n"
+
+    metadata = extract_header_metadata(text)
+
+    assert metadata.age == 73
+    assert metadata.gender is None
+    assert metadata.race is None
+
+
+def test_demographics_without_gender_requires_following_paciente_line() -> None:
+    """Anti-falso-positivo: linha sem ``Sexo`` sem ``Paciente:`` abaixo → None."""
+    text = "FULANO DE TAL SILVA - Idade: 73a.\nAbertura:\n"
+
+    metadata = extract_header_metadata(text)
+
+    assert metadata.age is None
+    assert metadata.gender is None
+    assert metadata.race is None
+
+
+def test_extracts_demographics_without_gender_with_race_when_followed_by_paciente() -> None:
+    """Regressão CER/SESAB: sem ``Sexo`` mas com ``Raça/Cor`` antes de ``Paciente:``."""
+    text = "FULANO DE TAL SILVA - Idade: 73a. - Raça/Cor: Parda\nPaciente:\nAbertura:\n"
+
+    metadata = extract_header_metadata(text)
+
+    assert metadata.age == 73
+    assert metadata.gender is None
+    assert metadata.race == "Parda"
+
+
+@pytest.mark.parametrize(
+    ("age_token", "expected_age"),
+    [
+        ("73a.", 73),
+        ("73a", 73),
+        ("1 ano", 1),
+        ("73 anos", 73),
+    ],
+)
+def test_extracts_age_unit_variations(age_token: str, expected_age: int) -> None:
+    """Aceita variações usuais de unidade de idade."""
+    text = f"FULANO DE TAL SILVA - Idade: {age_token} - Sexo Masculino\nPaciente:\n"
+
+    metadata = extract_header_metadata(text)
+
+    assert metadata.age == expected_age
+    assert metadata.gender == "M"
+    assert metadata.race is None
+
+
+@pytest.mark.parametrize(
+    ("gender_raw", "expected_gender"),
+    [
+        ("Ignorado", "Ignorado"),
+        ("Não informado", "Não informado"),
+        ("nao informado", "Não informado"),
+    ],
+)
+def test_extracts_gender_unknown_variations(gender_raw: str, expected_gender: str) -> None:
+    """Aceita ``Ignorado`` e ``Não informado`` preservando normalização do HMD."""
+    text = f"FULANO DE TAL SILVA - Idade: 73a. - Sexo: {gender_raw}\nPaciente:\n"
+
+    metadata = extract_header_metadata(text)
+
+    assert metadata.age == 73
+    assert metadata.gender == expected_gender
+    assert metadata.race is None
+
+
 # ── R1/D1 (change painel-ats-parity, slice 001): unidade de origem ─────────
 #
 # Layout real do corpus: ``Unid. Origem:`` sozinho numa linha e o nome da

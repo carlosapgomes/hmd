@@ -268,26 +268,56 @@ _ORIGIN_UNIT_MAX_LENGTH = 128
 # slice 001, R1/D3) ───────────────────────────────────────────────────────────
 # O cabeçalho repete-se por página e, na extração linear do PyMuPDF, rótulos e
 # valores desalinham: a demografia vem na linha ANTES do rótulo ``Paciente:``
-# sozinho (``<NOME> - Idade: 79a. - Sexo: F - Raça/Cor: Parda``). A âncora
-# anti-falso-positivo exige os TRÊS marcadores NA MESMA LINHA, nesta ordem —
-# idade mencionada em texto clínico isolado não casa. Fonte única do pattern:
-# o slice 002 da anonymization importa daqui (mesma direção do reuso de
-# ``extract_agency_record_number``).
+# sozinho (``<NOME> - Idade: 79a. - Sexo: F - Raça/Cor: Parda`` ou, em
+# relatórios reais da CER/SESAB, sem ``Raça/Cor`` e/ou sem ``Sexo``). A âncora
+# principal exige ``Idade`` + ``Sexo`` na mesma linha, nesta ordem, e aceita
+# ``Raça/Cor`` opcionalmente (quando presente, precisa pertencer ao enum IBGE +
+# "Não informado"; se estiver ausente, ``race=None``). Quando ``Sexo`` também é
+# omitido, o fallback exige a linha imediatamente seguinte igual a ``Paciente:``
+# e prefixo plausível antes de ``- Idade:``, mantendo a guarda contra menções
+# clínicas isoladas de idade. Fonte única do pattern: a anonymization importa
+# daqui (mesma direção do reuso de ``extract_agency_record_number``).
+_AGE_UNIT_PATTERN = r"(?:anos?|a\.?)(?![A-Za-zÀ-ÖØ-öø-ÿ])"
 # Enum IBGE do DATASUS (feminino, como no formulário do SUS) + ausência —
 # domínio FECHADO: aberturas de sufixo (``[ao]``, ``Fem?``) ampliariam o
 # domínio além do contrato e casariam variantes não-IBGE (P1 da review do
 # slice 002); acentuação/case seguem tolerantes (extração de PDF).
 _RACE_ALTERNATION = r"Branca|Preta|Parda|Amarela|Ind[íi]gena|N[ãa]o informado"
-# Sexo do cabeçalho: letra ("Sexo: F") ou palavra completa ("Sexo Feminino"/
-# "Sexo Masculino", layout real do corpus) — dois-pontos OPCIONAL; abreviações
-# ("Fem"/"Masc") estão FORA do domínio.
-_GENDER_ALTERNATION = r"F|M|Feminino|Masculino"
+# Sexo do cabeçalho: letra ("Sexo: F"), palavra completa ("Sexo Feminino"/
+# "Sexo Masculino", layout real do corpus) ou ausência declarada ("Ignorado"/
+# "Não informado") — dois-pontos OPCIONAL; abreviações ("Fem"/"Masc") estão
+# FORA do domínio.
+_GENDER_ALTERNATION = r"F|M|Feminino|Masculino|Ignorado|N[ãa]o\s+informado"
 DEMOGRAPHICS_LINE_PATTERN = re.compile(
-    r"Idade\s*:\s*(?P<age>\d+)\s*a\.?"
+    rf"Idade\s*:\s*(?P<age>\d+)\s*{_AGE_UNIT_PATTERN}"
     rf".*?Sexo\s*:?\s*(?P<gender>{_GENDER_ALTERNATION})\b"
-    rf".*?Ra[çc]a\s*/\s*Cor\s*:?\s*(?P<race>{_RACE_ALTERNATION})\b",
+    rf"(?:.*?Ra[çc]a\s*/\s*Cor\s*:?\s*(?P<race>{_RACE_ALTERNATION})\b|(?!.*Ra[çc]a\s*/\s*Cor))",
     flags=re.IGNORECASE,
 )
+_PACIENTE_LABEL_ALONE_PATTERN = re.compile(r"^paciente\s*:?\s*$")
+_DEMOGRAPHICS_AGE_ONLY_HEADER_PATTERN = re.compile(
+    r"^\s*(?P<prefix>[^:\d]+?)\s*[-–—]\s*"
+    rf"Idade\s*:\s*(?P<age>\d+)\s*{_AGE_UNIT_PATTERN}"
+    rf"(?:\s*[-–—]\s*Ra[çc]a\s*/\s*Cor\s*:?\s*(?P<race>{_RACE_ALTERNATION})\b|\s*)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _normalize_gender(raw: str | None) -> str | None:
+    """Normaliza o sexo do cabeçalho para o contrato do HMD."""
+    if raw is None:
+        return None
+    folded = _fold_line(raw)
+    if folded in ("f", "feminino"):
+        return "F"
+    if folded in ("m", "masculino"):
+        return "M"
+    if folded == "ignorado":
+        return "Ignorado"
+    if folded == "nao informado":
+        return "Não informado"
+    return None
+
 
 # ``Dias em tela``: forma mesma-linha (``Dias em tela: 3``) e forma do layout
 # real (rótulo sozinho com o valor na linha imediatamente seguinte, contendo
@@ -315,29 +345,40 @@ class HeaderMetadata:
 def extract_header_metadata(text: str) -> HeaderMetadata:
     """Extrai idade/sexo/raça/dias-em-tela do cabeçalho padrão SESAB (R1/D3).
 
-    Idade/sexo/raça vêm SOMENTE da linha de demografia canônica
-    (``DEMOGRAPHICS_LINE_PATTERN``: os três marcadores na mesma linha, na
-    ordem) — menção clínica isolada de idade não gera metadado.
-    ``days_on_screen`` é o MAIOR valor de ``Dias em tela`` entre as
-    ocorrências do texto (molde ats-web), aceitando a forma mesma-linha e a
-    forma multilinha do layout real. ``origin_unit`` vem do rótulo
-    ``Unid. Origem:`` (mesma-linha ou rótulo sozinho + valor plausível na
-    linha seguinte). Gênero normalizado para a letra (F/M): o
-    layout real traz a palavra completa (``Sexo Feminino``) e outros trazem a
-    letra (``Sexo: F``). Função pura, zero I/O.
+    Idade/sexo/raça vêm da linha de demografia canônica
+    (``DEMOGRAPHICS_LINE_PATTERN``: ``Idade`` + ``Sexo`` na mesma linha, na
+    ordem, com ``Raça/Cor`` opcional). Quando ``Sexo`` também é omitido,
+    aceita ``<NOME> - Idade: ...`` (com ou sem ``Raça/Cor``) apenas se a linha
+    imediatamente seguinte for ``Paciente:`` sozinha — menção clínica isolada
+    de idade não gera metadado. ``days_on_screen`` é o MAIOR valor de
+    ``Dias em tela`` entre as ocorrências do texto (molde ats-web), aceitando
+    a forma mesma-linha e a forma multilinha do layout real. ``origin_unit``
+    vem do rótulo ``Unid. Origem:`` (mesma-linha ou rótulo sozinho + valor
+    plausível na linha seguinte). Gênero normalizado para ``F``/``M`` (quando
+    letra ou ``Feminino``/``Masculino``), ``Ignorado`` ou ``Não informado``.
+    Função pura, zero I/O.
     """
     age: int | None = None
     gender: str | None = None
     race: str | None = None
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
         match = DEMOGRAPHICS_LINE_PATTERN.search(line)
         if match is not None:
             age = int(match.group("age"))
-            # Gênero normalizado para a letra (F/M): o layout real traz a
-            # palavra completa ("Feminino") e outros trazem a letra.
-            gender = match.group("gender").strip().upper()[0]
+            gender = _normalize_gender(match.group("gender"))
             race = match.group("race")
             break
+        if (
+            index + 1 < len(lines)
+            and _PACIENTE_LABEL_ALONE_PATTERN.match(_fold_line(lines[index + 1])) is not None
+        ):
+            age_only = _DEMOGRAPHICS_AGE_ONLY_HEADER_PATTERN.match(line)
+            if age_only is not None and not _starts_sesab_field(age_only.group("prefix")):
+                age = int(age_only.group("age"))
+                gender = None
+                race = age_only.group("race")
+                break
     return HeaderMetadata(
         age=age,
         gender=gender,

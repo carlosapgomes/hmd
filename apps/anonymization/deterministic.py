@@ -78,6 +78,41 @@ _DATE_PATTERN = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b")
 # que menção clínica isolada de idade vire nome (âncora tripla).
 _PACIENTE_LABEL_ALONE_PATTERN = re.compile(r"^paciente\s*:?\s*$")
 _NAME_BEFORE_AGE_PATTERN = re.compile(r"^(?P<name>.+?)\s*-?\s*Idade\s*:", flags=re.IGNORECASE)
+_NAME_SUFFIX_BEFORE_AGE_PATTERN = re.compile(r"\s*[-–—]\s*Idade\b.*$", flags=re.IGNORECASE)
+_NON_NAME_CHARS_PATTERN = re.compile(r"[^A-Za-zÀ-ÖØ-öø-ÿ'’\-\s]")
+_KNOWN_HEADER_LABEL_FIRST_WORDS: frozenset[str] = frozenset(
+    {
+        "relatorio",
+        "governo",
+        "secretaria",
+        "central",
+        "municipio",
+        "motivo",
+        "unid",
+        "unidade",
+        "complemento",
+        "resumo",
+        "abertura",
+        "codigo",
+        "dias",
+        "data",
+        "hora",
+        "pag",
+        "pagina",
+        "paciente",
+        "cns",
+        "cpf",
+        "sexo",
+        "idade",
+        "nascimento",
+        "raca",
+    }
+)
+_KNOWN_HEADER_LABEL_PREFIXES: tuple[str, ...] = (
+    "nome social",
+    "nome do paciente",
+    "historia clinica",
+)
 
 # Nome social (R2/D2): captura CONSERVADORA — apenas valor à direita do rótulo,
 # na MESMA linha; rótulo sozinho (campo vazio) não faz fallback para linhas
@@ -158,11 +193,13 @@ def extract_patient_name(text: str) -> str | None:
 
     Ordem de tentativa (change sesab-header-extraction, slice 002, R1/D1):
 
-    1. **Âncora do cabeçalho padrão**: linha de demografia canônica
-       (``DEMOGRAPHICS_LINE_PATTERN`` — ``Idade``+``Sexo``+``Raça/Cor`` na
-       MESMA linha, na ordem) cuja linha seguinte é o rótulo ``Paciente:``
-       sozinho; nome = prefixo da linha até ``Idade:``, validado com ≥ 2
-       palavras com letras;
+    1. **Âncora do cabeçalho padrão**: linha anterior a ``Paciente:`` sozinho
+       — caminho principal pela linha de demografia canônica
+       (``DEMOGRAPHICS_LINE_PATTERN`` — ``Idade``+``Sexo`` na mesma linha, com
+       ``Raça/Cor`` opcional) e fallback seguro estilo ``ats-web`` quando o
+       prefixo antes de eventual ``- Idade ...`` (ou a linha inteira) é um nome
+       plausível (sem dígitos, sem ``:``, sem prefixo de rótulo conhecido e com
+       ≥ 2 palavras com letras);
     2. rótulos mesma-linha ``Paciente:``/``Nome do Paciente:``/``Nome:``
        (case tolerante) — valor até a quebra do campo seguinte —, que
        permanecem para outros layouts.
@@ -325,25 +362,57 @@ def run_deterministic_extraction(text: str) -> DeterministicExtraction:
 
 
 def _patient_name_from_header_anchor(lines: Sequence[str]) -> str | None:
-    """Nome do paciente pela âncora da linha de demografia do cabeçalho (R1).
+    """Nome do paciente pela linha anterior a ``Paciente:`` sozinho (R1).
 
-    Exige as TRÊS condições: linha de demografia canônica (marcadores
-    ``Idade``+``Sexo``+``Raça/Cor`` na mesma linha), rótulo ``Paciente:`` sozinho
-    na linha SEGUINTE e prefixo com ≥ 2 palavras com letras. Primeira ocorrência
-    válida vence (blocos repetidos por página).
+    Caminho principal: linha de demografia canônica (``Idade`` + ``Sexo`` na
+    mesma linha, ``Raça/Cor`` opcional). Fallback seguro estilo ``ats-web``:
+    remove eventual sufixo ``- Idade ...`` e valida plausibilidade do nome
+    (sem dígitos, sem ``:``, sem prefixo de rótulo conhecido e ≥ 2 palavras com
+    letras). Primeira ocorrência válida vence (blocos repetidos por página).
     """
     for index, line in enumerate(lines[:-1]):
-        if DEMOGRAPHICS_LINE_PATTERN.search(line) is None:
-            continue
         if _PACIENTE_LABEL_ALONE_PATTERN.match(_fold(lines[index + 1])) is None:
             continue
-        match = _NAME_BEFORE_AGE_PATTERN.match(line)
-        if match is None:
-            continue
-        name = match.group("name").strip().strip("-–—").strip()
-        if _has_at_least_two_letter_words(name):
-            return name
+        if DEMOGRAPHICS_LINE_PATTERN.search(line) is not None:
+            match = _NAME_BEFORE_AGE_PATTERN.match(line)
+            if match is not None:
+                candidate = _normalize_name_candidate(match.group("name"))
+                if _is_plausible_patient_name(candidate):
+                    return candidate
+        stripped = _NAME_SUFFIX_BEFORE_AGE_PATTERN.sub("", line)
+        candidate = _normalize_name_candidate(stripped)
+        if _is_plausible_patient_name(candidate):
+            return candidate
     return None
+
+
+def _normalize_name_candidate(raw: str) -> str:
+    """Remove pontuação/espaços de borda e colapsa espaços internos."""
+    return re.sub(r"\s+", " ", raw.strip().strip("-–—").strip())
+
+
+def _is_plausible_patient_name(value: str) -> bool:
+    """Valida se o candidato antes de ``Paciente:`` é um nome plausível."""
+    if not value:
+        return False
+    if any(char.isdigit() for char in value):
+        return False
+    if ":" in value:
+        return False
+    if _NON_NAME_CHARS_PATTERN.search(value):
+        return False
+    folded = _fold(value)
+    words = folded.split()
+    if not words:
+        return False
+    if words[0] in _KNOWN_HEADER_LABEL_FIRST_WORDS:
+        return False
+    if any(
+        folded == prefix or folded.startswith(f"{prefix} ")
+        for prefix in _KNOWN_HEADER_LABEL_PREFIXES
+    ):
+        return False
+    return _has_at_least_two_letter_words(value)
 
 
 def _has_at_least_two_letter_words(value: str) -> bool:

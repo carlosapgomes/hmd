@@ -128,6 +128,24 @@ def test_orphan_clinical_demographics_not_tokenized_as_pessoa() -> None:
     assert result.pseudonym_map == {}
 
 
+@_NER_OFF
+def test_header_without_race_tokenizes_patient_name() -> None:
+    """Regressão CER/SESAB: cabeçalho sem ``Raça/Cor`` tokeniza o nome em ``<PESSOA_1>``."""
+    text = (
+        "RELATÓRIO DE OCORRÊNCIAS\n"
+        "5040778\n"
+        "ANTONIO CARLOS PEREIRA LIMA - Idade: 73a.  - Sexo Masculino\n"
+        "Paciente:\n"
+        "Abertura:\n" + _CLINICAL_BODY
+    )
+
+    result = anonymize_text(text)
+
+    assert result.anonymized_text.count("<PESSOA_1>") == 1
+    assert result.pseudonym_map["<PESSOA_1>"] == {"value": _NAME, "entity_type": "PESSOA"}
+    assert _find_folded_occurrences(result.anonymized_text, _NAME) == []
+
+
 @pytest.mark.django_db
 @_NER_OFF
 def test_wrapper_persists_linkage_from_real_layout() -> None:

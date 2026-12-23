@@ -4,6 +4,24 @@ Formato: versões com resumo por change (Keep a Changelog adaptado ao workflow
 OpenSpec — cada change tem proposal/design/slices/specs arquivados em
 `openspec/changes/archive/`).
 
+## [0.1.36] — 2026-12-23
+
+**Evita sobre-captura de `extract_patient_name` em cabeçalhos tabulares de
+anexos** (`4f39e6c`). Suíte 3066 → **3070** (+4 testes). **SEM migrations,
+SEM seeds** (deploy direto de imagem: `pull` + `--profile workers up -d`;
+rollback direto para `v0.1.35`).
+
+- **Anonimização determinística (`apps/anonymization/deterministic.py`)**:
+  `_capture_field_value` passa a cortar campos tabulares/rótulos inline à
+  direita do nome na mesma linha (`_strip_inline_field_tail`: `tab`/2+
+  espaços com `:` ou dígito, sufixos após traço/pipe, rótulos comuns de
+  prontuário como `Data Nasc:`, `Dt. ...:`, `Prontuário:`, `Atendimento:`,
+  `Telefone:`, etc.) e restringe continuações multilinha a linhas nominais
+  plausíveis (`_is_name_continuation_line`), parando em linha em branco ou
+  rótulos não-SESAB na linha seguinte. Preserva o token semeado `<PESSOA_N>`
+  do caso no texto anonimizado do anexo e evita falsos positivos de
+  `mismatch` na verificação LLM.
+
 ## [0.1.35] — 2026-12-22
 
 **Extração demográfica e anonimização do nome sem `Raça/Cor` ou `Sexo` no

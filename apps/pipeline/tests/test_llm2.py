@@ -855,3 +855,80 @@ def test_aggregate_refuses_even_with_empty_motivos() -> None:
         }
     )
     assert agg == {"suggestion": "recusar", "motivos": []}
+
+
+@pytest.mark.django_db
+def test_llm2_resolves_gemini_model_and_preserves_llm1_metadata(owner_user: User) -> None:
+    """R3: resolve modelo via ``resolve_stage_model('llm2')`` (fallback ``GEMINI_MODEL``)
+    e grava ``provider`` + ``llm2`` preservando ``llm1`` sem PHI."""
+    case = _make_llm_summarizing_case(owner=owner_user)
+    case.llm_execution_metadata = {
+        "provider": "gemini",
+        "llm1": {"model": "gemini-2.5-pro", "service_tier": "standard"},
+    }
+    case.save(update_fields=["llm_execution_metadata"])
+    fake = ScriptedLlmClient([json.dumps(_llm2_response())])
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        LLM2_MODEL="",
+        GEMINI_MODEL="gemini-2.5-flash",
+        LLM_CLIENT_FACTORY=lambda: fake,
+    ):
+        run_llm2_summarization(case, user=None, role=SYSTEM_ROLE)
+
+    case.refresh_from_db()
+    assert fake.calls[0][0] == "gemini-2.5-flash"
+    assert case.llm_execution_metadata == {
+        "provider": "gemini",
+        "llm1": {"model": "gemini-2.5-pro", "service_tier": "standard"},
+        "llm2": {"model": "gemini-2.5-flash", "service_tier": "standard"},
+    }
+    serialized_meta = json.dumps(case.llm_execution_metadata, ensure_ascii=False)
+    for entry in case.pseudonym_map.values():
+        assert entry["value"] not in serialized_meta
+    assert "<PESSOA_1>" not in serialized_meta
+
+
+@pytest.mark.django_db
+def test_llm2_does_not_write_execution_metadata_when_cleaned(owner_user: User) -> None:
+    """R3: em ``CLEANED`` durante chamada LLM2, ``llm_execution_metadata`` não é alterado."""
+    case = _make_llm_summarizing_case(owner=owner_user)
+    initial_meta = {
+        "provider": "gemini",
+        "llm1": {"model": "gemini-2.5-pro", "service_tier": "standard"},
+    }
+    case.llm_execution_metadata = dict(initial_meta)
+    case.save(update_fields=["llm_execution_metadata"])
+
+    class _ClosingClient(ScriptedLlmClient):
+        def complete(
+            self,
+            model: str,
+            messages: Sequence[dict[str, str]],
+            *,
+            json_schema: dict[str, Any] | None = None,
+        ) -> str:
+            case.administratively_close(
+                user=owner_user,
+                role="admin",
+                reason_code="other",
+                reason_text="encerrado em voo",
+                lock_snapshot={"had_lock": False},
+            )
+            return super().complete(model, messages, json_schema=json_schema)
+
+    fake = _ClosingClient([json.dumps(_llm2_response())])
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        LLM2_MODEL="",
+        GEMINI_MODEL="gemini-2.5-flash",
+        LLM_CLIENT_FACTORY=lambda: fake,
+    ):
+        result = run_llm2_summarization(case, user=None, role=SYSTEM_ROLE)
+
+    case.refresh_from_db()
+    assert result.suggestions == {}
+    assert case.status == CaseStatus.CLEANED
+    assert case.summary_text == ""
+    assert case.llm_execution_metadata == initial_meta

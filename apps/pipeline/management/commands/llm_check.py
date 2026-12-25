@@ -19,14 +19,18 @@ Uso:
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 
-from apps.pipeline.llm import LlmClient, LlmError, get_llm_client
+from apps.pipeline.llm import LlmClient, LlmError, get_llm_client, resolve_stage_model
 
-# Aliases aceitos por ``--models`` → settings do modelo de cada estágio.
+# Aliases aceitos por ``--models`` → estágios e settings do modelo de cada estágio.
+STAGE_BY_ALIAS: dict[str, Literal["llm1", "llm2"]] = {
+    "l1": "llm1",
+    "l2": "llm2",
+}
 MODEL_SETTING_BY_ALIAS: dict[str, str] = {
     "l1": "LLM1_MODEL",
     "l2": "LLM2_MODEL",
@@ -37,8 +41,8 @@ PROBE_MESSAGE = "Responda: ok"
 
 class Command(BaseCommand):
     help = (
-        "Executa 1 chamada mínima por modelo OpenRouter configurado e reporta "
-        "modelo/ok ou LlmError.kind/latência (diagnóstico manual, fora do CI)"
+        "Executa 1 chamada mínima por modelo LLM configurado no provedor ativo e "
+        "reporta provider/modelo/ok ou LlmError.kind/latência (diagnóstico manual, fora do CI)"
     )
 
     def add_arguments(self, parser: CommandParser) -> None:
@@ -49,10 +53,8 @@ class Command(BaseCommand):
         )
 
     def _model_for_alias(self, alias: str) -> str:
-        """Devolve o modelo do alias (``LLM1_MODEL``/``LLM2_MODEL``), ou vazio."""
-        setting_name = MODEL_SETTING_BY_ALIAS[alias]
-        value: str = getattr(settings, setting_name, "")
-        return value.strip()
+        """Resolve o modelo efetivo do alias via ``resolve_stage_model``."""
+        return resolve_stage_model(STAGE_BY_ALIAS[alias])
 
     def handle(self, *args: Any, **options: Any) -> None:
         aliases = [
@@ -64,6 +66,7 @@ class Command(BaseCommand):
                 f"Aliases desconhecidos em --models: {', '.join(unknown)} (use l1, l2)."
             )
 
+        provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
         client: LlmClient | None = None
         failures = 0
         for alias in aliases:
@@ -71,7 +74,7 @@ class Command(BaseCommand):
             if not model:
                 failures += 1
                 self.stdout.write(
-                    f"{alias}: result=modelo_nao_configurado "
+                    f"{alias}: result=modelo_nao_configurado provider={provider} "
                     f"model_setting={MODEL_SETTING_BY_ALIAS[alias]}"
                 )
                 continue
@@ -80,11 +83,12 @@ class Command(BaseCommand):
                 try:
                     client = get_llm_client()
                 except LlmError as exc:
-                    # Falha fechado na construção (ex.: OPENROUTER_API_KEY
+                    # Falha fechado na construção (ex.: OPENROUTER_API_KEY/GEMINI_API_KEY
                     # ausente) — conta como falha do modelo.
                     failures += 1
                     self.stdout.write(
-                        f"{alias}: result=erro kind={exc.kind} message={exc} model={model}"
+                        f"{alias}: result=erro provider={provider} "
+                        f"kind={exc.kind} message={exc} model={model}"
                     )
                     continue
 
@@ -95,12 +99,14 @@ class Command(BaseCommand):
                 failures += 1
                 elapsed_ms = (time.perf_counter() - start) * 1000
                 self.stdout.write(
-                    f"{alias}: result=erro kind={exc.kind} message={exc} "
+                    f"{alias}: result=erro provider={provider} kind={exc.kind} message={exc} "
                     f"model={model} latency_ms={elapsed_ms:.0f}"
                 )
                 continue
             elapsed_ms = (time.perf_counter() - start) * 1000
-            self.stdout.write(f"{alias}: result=ok model={model} latency_ms={elapsed_ms:.0f}")
+            self.stdout.write(
+                f"{alias}: result=ok provider={provider} model={model} latency_ms={elapsed_ms:.0f}"
+            )
 
         if failures:
             raise CommandError(

@@ -955,3 +955,27 @@ def test_ack_retention_serve_document_200_for_creator(
 
     assert Case.objects.get(pk=case.case_id).status == CaseStatus.CLEANED
     assert client.get(url).status_code == 200
+
+
+@pytest.mark.django_db
+def test_ack_minimization_preserves_llm_execution_metadata(
+    nir_user: User,
+    doctor_user: User,
+) -> None:
+    """R1 (google-genai-provider): minimização no CLEANED preserva ``llm_execution_metadata``."""
+    metadata = {
+        "provider": "gemini",
+        "llm1": {"model": "gemini-2.5-flash", "service_tier": "standard"},
+        "llm2": {"model": "gemini-2.5-flash", "service_tier": "standard"},
+    }
+    case = _denial_final_case(created_by=nir_user, decided_by=doctor_user)
+    case.llm_execution_metadata = metadata
+    case.save(update_fields=["llm_execution_metadata"])
+
+    acknowledge_case_receipt(case, user=nir_user, role=NIR_ROLE)
+
+    fresh = Case.objects.get(pk=case.case_id)
+    assert fresh.status == CaseStatus.CLEANED
+    assert fresh.structured_data == {}
+    assert fresh.summary_text == ""
+    assert fresh.llm_execution_metadata == metadata

@@ -515,6 +515,33 @@ class TestPurgeServiceTransaction(TransactionTestCase):
             assert record.exc_info is None
             assert record.exc_text is None
 
+    def test_purge_service_preserves_llm_execution_metadata(self) -> None:
+        """R1 (google-genai-provider): purga minimiza dados clínicos mas preserva
+        ``llm_execution_metadata`` e não o trata como dado retido na re-execução."""
+        metadata = {
+            "provider": "gemini",
+            "llm1": {"model": "gemini-2.5-flash", "service_tier": "standard"},
+            "llm2": {"model": "gemini-2.5-flash", "service_tier": "standard"},
+        }
+        case = _make_cleaned_case(self.nir_user)
+        _seed_retained_clinical_data(case)
+        case.llm_execution_metadata = metadata
+        case.save(update_fields=["llm_execution_metadata"])
+
+        first = purge_closed_case_data(case)
+        fresh = Case.objects.get(pk=case.pk)
+        assert first.cleaned_fields
+        assert fresh.structured_data == {}
+        assert fresh.summary_text == ""
+        assert fresh.llm_execution_metadata == metadata
+
+        events_after_first = fresh.events.count()
+        second = purge_closed_case_data(fresh)
+        fresh.refresh_from_db()
+        assert second.cleaned_fields == ()
+        assert fresh.events.count() == events_after_first
+        assert fresh.llm_execution_metadata == metadata
+
 
 # ── TransactionTestCase: comando (commit real + durable) ────────────────────
 

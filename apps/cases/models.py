@@ -255,6 +255,7 @@ class Case(FSMModelMixin, models.Model):
     summary_text = models.TextField(blank=True)
     suggested_action = models.JSONField(default=dict, blank=True)
     policy_result = models.JSONField(default=dict, blank=True)
+    llm_execution_metadata = models.JSONField(default=dict, blank=True)
 
     # Lock/lease de exclusividade de mutação (design D6, slice 004): espelho
     # do ats-web — dono (FK SET_NULL), concessão/vencimento (indexado), token

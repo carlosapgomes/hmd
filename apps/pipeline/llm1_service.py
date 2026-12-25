@@ -74,7 +74,12 @@ from apps.cases.procedures import (
 )
 from apps.llm.services import build_case_prompts, prompt_usage
 from apps.pipeline.json_parser import LlmJsonParseError, decode_llm_json_object
-from apps.pipeline.llm import LlmClient, LlmPipelineError, get_llm_client
+from apps.pipeline.llm import (
+    LlmClient,
+    LlmPipelineError,
+    get_llm_client,
+    resolve_stage_model,
+)
 from apps.pipeline.procedure_reconciliation import (
     GroupResolution,
     ReconciliationResult,
@@ -195,6 +200,7 @@ def _decode_and_validate(
 
 def _call_with_corrective_retry(
     client: LlmClient,
+    model: str,
     messages: Sequence[dict[str, str]],
     json_schema: dict[str, Any],
     schema_model: type[StrictModel],
@@ -206,13 +212,13 @@ def _call_with_corrective_retry(
     ``LlmPipelineError("llm1_<motivo>")`` (fail-closed; o orquestrador é o
     dono do ``fail_processing``).
     """
-    raw_response = client.complete(settings.LLM1_MODEL, list(messages), json_schema=json_schema)
+    raw_response = client.complete(model, list(messages), json_schema=json_schema)
     validated, failure = _decode_and_validate(raw_response, schema_model)
     if validated is not None:
         return validated, False
     assert failure is not None
     corrected = _append_instruction(messages, _RETRY_INSTRUCTION_BY_REASON[failure])
-    retry_response = client.complete(settings.LLM1_MODEL, corrected, json_schema=json_schema)
+    retry_response = client.complete(model, corrected, json_schema=json_schema)
     validated, failure = _decode_and_validate(retry_response, schema_model)
     if validated is not None:
         return validated, True
@@ -615,8 +621,10 @@ def run_llm1_extraction(
             "schema": normalize_schema_for_response_format(schema_model),
         }
         client = get_llm_client()
+        model = resolve_stage_model("llm1")
+        provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
         validated, retry_used = _call_with_corrective_retry(
-            client, messages, json_schema, schema_model
+            client, model, messages, json_schema, schema_model
         )
         artifact = validated.model_dump(mode="json")
         _assert_tokens_only(case, artifact)
@@ -706,8 +714,16 @@ def run_llm1_extraction(
                     if fresh_declared != declared_types:
                         obsolete_execution = True
             if pending_failure is None and not obsolete_execution:
+                metadata = (
+                    dict(current.llm_execution_metadata)
+                    if isinstance(current.llm_execution_metadata, dict)
+                    else {}
+                )
+                metadata["provider"] = provider
+                metadata["llm1"] = {"model": model, "service_tier": "standard"}
                 current.structured_data = artifact
-                current.save(update_fields=["structured_data"])
+                current.llm_execution_metadata = metadata
+                current.save(update_fields=["structured_data", "llm_execution_metadata"])
                 llm1_payload: dict[str, object] = {
                     "prompts": prompt_versions,
                     "declared_types": list(declared_types),

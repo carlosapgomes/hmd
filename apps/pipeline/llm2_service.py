@@ -57,7 +57,12 @@ from apps.cases.procedure_review import (
 from apps.cases.procedures import get_declared_procedure_types
 from apps.llm.services import build_case_prompts, prompt_usage
 from apps.pipeline.json_parser import LlmJsonParseError, decode_llm_json_object
-from apps.pipeline.llm import LlmClient, LlmPipelineError, get_llm_client
+from apps.pipeline.llm import (
+    LlmClient,
+    LlmPipelineError,
+    get_llm_client,
+    resolve_stage_model,
+)
 from apps.pipeline.prior_case import PriorCaseSummary, lookup_prior_case_context
 from apps.pipeline.ptbr_language_guard import collect_forbidden_terms
 from apps.pipeline.schemas import normalize_schema_for_response_format
@@ -164,6 +169,7 @@ def _decode_and_validate(
 
 def _call_with_corrective_retry(
     client: LlmClient,
+    model: str,
     messages: Sequence[dict[str, str]],
     json_schema: dict[str, Any],
     declared: Sequence[str],
@@ -171,7 +177,7 @@ def _call_with_corrective_retry(
     sem_recomendacao_types: AbstractSet[str] = frozenset(),
 ) -> tuple[Llm2Response, bool]:
     """Uma chamada + no máximo 1 retry corretivo tipado (regime do 004)."""
-    raw_response = client.complete(settings.LLM2_MODEL, list(messages), json_schema=json_schema)
+    raw_response = client.complete(model, list(messages), json_schema=json_schema)
     validated, failure = _decode_and_validate(
         raw_response, declared, sem_recomendacao_types=sem_recomendacao_types
     )
@@ -179,7 +185,7 @@ def _call_with_corrective_retry(
         return validated, False
     assert failure is not None
     corrected = _append_instruction(messages, _RETRY_INSTRUCTION_BY_REASON[failure])
-    retry_response = client.complete(settings.LLM2_MODEL, corrected, json_schema=json_schema)
+    retry_response = client.complete(model, corrected, json_schema=json_schema)
     validated, failure = _decode_and_validate(
         retry_response, declared, sem_recomendacao_types=sem_recomendacao_types
     )
@@ -522,8 +528,11 @@ def run_llm2_summarization(
         if entry.get("recommendation") == "sem_recomendacao"
     )
     client = get_llm_client()
+    model = resolve_stage_model("llm2")
+    provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
     validated, retry_used = _call_with_corrective_retry(
         client,
+        model,
         messages,
         json_schema,
         declared_types,
@@ -596,9 +605,19 @@ def run_llm2_summarization(
             elif pending_failure is not None and _event is not None:
                 record_review_invalidated(locked, _event, pending_failure)
         if pending_failure is None:
+            metadata = (
+                dict(locked.llm_execution_metadata)
+                if isinstance(locked.llm_execution_metadata, dict)
+                else {}
+            )
+            metadata["provider"] = provider
+            metadata["llm2"] = {"model": model, "service_tier": "standard"}
             locked.summary_text = validated.summary_text
             locked.suggested_action = suggested_action
-            locked.save(update_fields=["summary_text", "suggested_action"])
+            locked.llm_execution_metadata = metadata
+            locked.save(
+                update_fields=["summary_text", "suggested_action", "llm_execution_metadata"]
+            )
             suggestions_payload = {
                 procedure_type: str(entry["suggestion"])
                 for procedure_type, entry in final_suggestions.items()

@@ -419,6 +419,85 @@ class TestLlmCheck:
 
         assert [call[0] for call in fake.calls] == ["modelo-2"]
 
+    def test_llm_check_reports_openrouter_provider_on_each_stage_line(self) -> None:
+        fake = FakeLlmClient()
+        out = io.StringIO()
+
+        with override_settings(
+            LLM_PROVIDER="openrouter",
+            LLM1_MODEL="modelo-1",
+            LLM2_MODEL="modelo-2",
+            LLM_CLIENT_FACTORY=lambda: fake,
+        ):
+            call_command("llm_check", models="l1,l2", stdout=out)
+
+        lines = [line for line in out.getvalue().splitlines() if line.strip()]
+        assert len(lines) == 2
+        assert all("provider=openrouter" in line and "result=ok" in line for line in lines)
+
+    def test_llm_check_gemini_fallback_to_gemini_model_and_reports_provider(self) -> None:
+        fake = FakeLlmClient()
+        out = io.StringIO()
+
+        with override_settings(
+            LLM_PROVIDER="gemini",
+            LLM1_MODEL="",
+            LLM2_MODEL="",
+            GEMINI_MODEL="gemini-2.5-flash",
+            LLM_CLIENT_FACTORY=lambda: fake,
+        ):
+            call_command("llm_check", models="l1,l2", stdout=out)
+
+        lines = [line for line in out.getvalue().splitlines() if line.strip()]
+        assert len(lines) == 2
+        assert all(
+            "provider=gemini" in line and "model=gemini-2.5-flash" in line and "result=ok" in line
+            for line in lines
+        )
+        assert [call[0] for call in fake.calls] == ["gemini-2.5-flash", "gemini-2.5-flash"]
+
+    def test_llm_check_gemini_missing_model_exits_nonzero_with_provider(self) -> None:
+        fake = FakeLlmClient()
+        out = io.StringIO()
+
+        with override_settings(
+            LLM_PROVIDER="gemini",
+            LLM1_MODEL="",
+            LLM2_MODEL="",
+            GEMINI_MODEL="",
+            LLM_CLIENT_FACTORY=lambda: fake,
+        ):
+            with pytest.raises(CommandError):
+                call_command("llm_check", models="l1,l2", stdout=out)
+
+        lines = [line for line in out.getvalue().splitlines() if line.strip()]
+        assert len(lines) == 2
+        assert all(
+            "provider=gemini" in line and "result=modelo_nao_configurado" in line for line in lines
+        )
+        assert fake.calls == []
+
+    def test_llm_check_client_error_reports_provider_and_exits_nonzero(self) -> None:
+        fake = FakeLlmClient()
+        fake.error = LlmError("rate_limit", "429", transient=True, status_code=429)
+        out = io.StringIO()
+
+        with override_settings(
+            LLM_PROVIDER="gemini",
+            LLM1_MODEL="",
+            LLM2_MODEL="",
+            GEMINI_MODEL="gemini-2.5-flash",
+            LLM_CLIENT_FACTORY=lambda: fake,
+        ):
+            with pytest.raises(CommandError):
+                call_command("llm_check", models="l1", stdout=out)
+
+        text = out.getvalue()
+        assert "provider=gemini" in text
+        assert "result=erro" in text
+        assert "kind=rate_limit" in text
+        assert "model=gemini-2.5-flash" in text
+
 
 class FakeGenAIClientSDK:
     """Substituto offline de ``google.genai.Client``."""

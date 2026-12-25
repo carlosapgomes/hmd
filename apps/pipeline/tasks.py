@@ -30,11 +30,12 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from django_q.tasks import async_task
 
 from apps.cases.events import CaseEventType
-from apps.cases.models import ActorType, CaseEvent
+from apps.cases.models import ActorType, Case, CaseEvent, CaseStatus
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +135,39 @@ def schedule_flex_retry(case_id: uuid.UUID | str, delay_seconds: int) -> bool:
         logger.info("llm_flex_retry_raced caso=%s", case_id)
         return True
     return True
+
+
+def recover_stale_llm_cases() -> int:
+    """Re-enfileira casos presos no pipeline LLM sem lock ativo nem retry pendente."""
+    from django_q.models import Schedule
+
+    now = timezone.now()
+    flex_timeout = int(getattr(settings, "GEMINI_FLEX_TIMEOUT_SECONDS", 420))
+    cutoff = now - timedelta(seconds=flex_timeout + 120)
+
+    candidates = (
+        Case.objects.filter(
+            status__in=[CaseStatus.LLM_EXTRACTING, CaseStatus.LLM_SUMMARIZING],
+            manual_review_required=False,
+            updated_at__lt=cutoff,
+        )
+        .filter(Q(locked_until__isnull=True) | Q(locked_until__lte=now))
+        .order_by("updated_at")
+        .values_list("case_id", "status")
+    )
+
+    requeued = 0
+    for case_id, status in candidates:
+        has_pending_schedule = Schedule.objects.filter(
+            Q(name__startswith=flex_retry_schedule_name(case_id))
+            | Q(name__startswith=f"procedure-review-recovery:{case_id}:")
+        ).exists()
+        if has_pending_schedule:
+            continue
+        enqueue_case_pipeline(case_id)
+        logger.info("llm_stale_case_recovered caso=%s status=%s", case_id, status)
+        requeued += 1
+    return requeued
 
 
 def recovery_schedule_name(case_id: uuid.UUID, confirmation_event_id: int) -> str:

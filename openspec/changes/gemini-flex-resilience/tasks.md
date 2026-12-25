@@ -6,7 +6,7 @@
 - [x] S2 — Eventos `CASE_LLM_RETRY_SCHEDULED`/`CASE_LLM_FALLBACK_STANDARD`, `flex_retry.py`, `schedule_flex_retry` e integração resiliente no `orchestrator.py` (checkpoint `LLM_SUMMARIZING`, fallback automático e retrocompatibilidade)
   Contract: slices/slice-002-flex-retry-fallback-orchestrator.md
 
-- [ ] S3 — Rotina e comando operacional `recover_stale_llm_cases` com guardas contra `CLEANED`, `manual_review_required=True`, lock ativo e `Schedule` pendente
+- [x] S3 — Rotina e comando operacional `recover_stale_llm_cases` com guardas contra `CLEANED`, `manual_review_required=True`, lock ativo e `Schedule` pendente
   Contract: slices/slice-003-recover-stale-llm-cases.md
 
 ## Workflow follow-up

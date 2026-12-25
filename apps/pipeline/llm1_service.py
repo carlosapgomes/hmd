@@ -35,6 +35,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from django.conf import settings
 from django.db import transaction
 from pydantic import ValidationError as PydanticValidationError
 
@@ -72,6 +73,7 @@ from apps.cases.procedures import (
     record_detected_procedures,
 )
 from apps.llm.services import build_case_prompts, prompt_usage
+from apps.pipeline.flex_retry import resolve_effective_service_tier
 from apps.pipeline.json_parser import LlmJsonParseError, decode_llm_json_object
 from apps.pipeline.llm import (
     LlmClient,
@@ -563,6 +565,8 @@ def run_llm1_extraction(
     *,
     user: User | None = None,
     role: str = "system",
+    client: LlmClient | None = None,
+    service_tier: str | None = None,
 ) -> Llm1ExtractionResult:
     """Executa LLM1 ponta a ponta para o caso (R2/R5 — sem transições).
 
@@ -620,11 +624,21 @@ def run_llm1_extraction(
             "name": schema_model.__name__,
             "schema": normalize_schema_for_response_format(schema_model),
         }
-        client = get_llm_client()
+        active_client = client if client is not None else get_llm_client()
+        if client is None and service_tier is not None:
+            with_overrides = getattr(active_client, "with_overrides", None)
+            if callable(with_overrides):
+                active_client = with_overrides(service_tier=service_tier)
         model = resolve_stage_model("llm1")
         provider = resolve_llm_provider()
+        effective_service_tier = resolve_effective_service_tier(
+            active_client,
+            provider=provider,
+            configured_gemini_tier=str(getattr(settings, "GEMINI_SERVICE_TIER", "") or ""),
+            service_tier=service_tier,
+        )
         validated, retry_used = _call_with_corrective_retry(
-            client, model, messages, json_schema, schema_model
+            active_client, model, messages, json_schema, schema_model
         )
         artifact = validated.model_dump(mode="json")
         _assert_tokens_only(case, artifact)
@@ -720,7 +734,7 @@ def run_llm1_extraction(
                     else {}
                 )
                 metadata["provider"] = provider
-                metadata["llm1"] = {"model": model, "service_tier": "standard"}
+                metadata["llm1"] = {"model": model, "service_tier": effective_service_tier}
                 current.structured_data = artifact
                 current.llm_execution_metadata = metadata
                 current.save(update_fields=["structured_data", "llm_execution_metadata"])

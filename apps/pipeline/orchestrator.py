@@ -32,9 +32,11 @@ from __future__ import annotations
 
 import logging
 import uuid
+from typing import Literal, cast
 
 from django.conf import settings
 from django.db import transaction
+from django.utils import timezone
 
 from apps.cases.locks import (
     CaseLock,
@@ -42,8 +44,9 @@ from apps.cases.locks import (
     assert_case_lock,
     claim_case_lock,
     release_case_lock,
+    renew_case_lock,
 )
-from apps.cases.models import Case, CaseStatus
+from apps.cases.models import ActorType, Case, CaseEvent, CaseStatus
 from apps.cases.procedure_review import (
     anonymized_text_digest_for_case,
     has_procedure_review_marker,
@@ -61,11 +64,26 @@ from apps.cases.reappearance import (
     archive_scheduling_repeat_after_llm1,
     finalize_summarization,
 )
-from apps.pipeline.llm import LlmPipelineError
+from apps.pipeline.flex_retry import (
+    FlexRetryState,
+    decide_on_transient_failure,
+    evaluate_stage_budget,
+    load_or_init_flex_retry_state,
+    mark_flex_completed,
+    with_flex_retry_state,
+)
+from apps.pipeline.llm import (
+    LlmClient,
+    LlmError,
+    LlmPipelineError,
+    get_llm_client,
+    resolve_llm_provider,
+)
 from apps.pipeline.llm1_service import run_llm1_extraction
 from apps.pipeline.llm2_service import run_llm2_summarization
 from apps.pipeline.policy import evaluate_case_policies
 from apps.pipeline.prior_case import record_prior_case_lookups
+from apps.pipeline.tasks import schedule_flex_retry
 
 logger = logging.getLogger(__name__)
 
@@ -203,30 +221,234 @@ def _capture_execution_digests(case: Case) -> dict[str, str | None]:
     }
 
 
-def _reconcile_stale_authority(case: Case, *, lock_token: uuid.UUID) -> str:
+def _is_flex_mode() -> bool:
+    """Retorna True apenas quando ``LLM_PROVIDER=gemini`` e ``GEMINI_SERVICE_TIER=flex``."""
+    tier = str(getattr(settings, "GEMINI_SERVICE_TIER", "") or "").strip().lower()
+    return resolve_llm_provider() == "gemini" and tier == "flex"
+
+
+def _apply_client_overrides(
+    base_client: LlmClient,
+    *,
+    service_tier: str,
+    timeout_seconds: int,
+) -> LlmClient:
+    with_overrides = getattr(base_client, "with_overrides", None)
+    if callable(with_overrides):
+        return cast(
+            LlmClient,
+            with_overrides(
+                service_tier=service_tier,
+                timeout_seconds=timeout_seconds,
+            ),
+        )
+    return base_client
+
+
+def _persist_flex_state_and_event(
+    case: Case,
+    state: FlexRetryState,
+    *,
+    event_type: str | None = None,
+    payload: dict[str, object] | None = None,
+    flex_fallback_used: bool | None = None,
+    clear_fallback_used: bool = False,
+) -> bool:
+    """Persiste estado ``flex_retry`` (e evento técnico opcional) sob row lock.
+
+    Retorna ``False`` quando o caso foi encerrado administrativamente (``CLEANED``).
+    """
+    with transaction.atomic():
+        locked = Case.objects.select_for_update().get(pk=case.pk)
+        if locked.status == CaseStatus.CLEANED:
+            return False
+        locked.llm_execution_metadata = with_flex_retry_state(
+            locked.llm_execution_metadata,
+            state,
+            flex_fallback_used=flex_fallback_used,
+            clear_fallback_used=clear_fallback_used,
+        )
+        locked.save(update_fields=["llm_execution_metadata"])
+        if event_type is not None:
+            CaseEvent.objects.create(
+                case=locked,
+                event_type=event_type,
+                actor_type=ActorType.SYSTEM,
+                actor=None,
+                actor_role=SYSTEM_ROLE,
+                payload=payload or {},
+            )
+    case.llm_execution_metadata = locked.llm_execution_metadata
+    return True
+
+
+def _prepare_flex_stage(
+    case: Case,
+    flex_state: FlexRetryState,
+    *,
+    stage: Literal["llm1", "llm2"],
+) -> tuple[FlexRetryState, LlmClient, str, bool]:
+    """Reavalia SLA antes de ``LLM1``/``LLM2`` e retorna ``(state, client, tier, aborted)``."""
+    now = timezone.now()
+    sla_seconds = int(getattr(settings, "GEMINI_FLEX_SLA_SECONDS", 900))
+    flex_timeout = int(getattr(settings, "GEMINI_FLEX_TIMEOUT_SECONDS", 420))
+    standard_timeout = int(getattr(settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", 120))
+    fallback_enabled = bool(getattr(settings, "GEMINI_FLEX_FALLBACK_TO_STANDARD", True))
+
+    budget = evaluate_stage_budget(
+        flex_state,
+        now=now,
+        sla_seconds=sla_seconds,
+        flex_timeout_seconds=flex_timeout,
+        standard_timeout_seconds=standard_timeout,
+        fallback_enabled=fallback_enabled,
+    )
+    next_state = budget.state
+    base_client = get_llm_client()
+    if budget.activated_fallback:
+        from apps.cases.events import CaseEventType
+
+        ok = _persist_flex_state_and_event(
+            case,
+            next_state,
+            event_type=CaseEventType.CASE_LLM_FALLBACK_STANDARD,
+            payload={
+                "stage": stage,
+                "reason": "sla_exceeded",
+                "status_code": None,
+                "attempts": next_state.attempts,
+                "elapsed_seconds": int(budget.elapsed_seconds),
+            },
+        )
+        if not ok:
+            return next_state, base_client, budget.service_tier, True
+    stage_client = _apply_client_overrides(
+        base_client,
+        service_tier=budget.service_tier,
+        timeout_seconds=budget.timeout_seconds,
+    )
+    return next_state, stage_client, budget.service_tier, False
+
+
+def _handle_flex_transient_error(
+    case: Case,
+    flex_state: FlexRetryState,
+    *,
+    stage: Literal["llm1", "llm2"],
+    exc: LlmError,
+) -> tuple[Literal["retry", "fallback", "fail", "cleaned"], FlexRetryState]:
+    """Trata erro transitório em modo Flex: retry ``Schedule.ONCE``, fallback ou falha."""
+    from apps.cases.events import CaseEventType
+
+    case.refresh_from_db()
+    if case.status == CaseStatus.CLEANED:
+        return "cleaned", flex_state
+
+    sla_seconds = int(getattr(settings, "GEMINI_FLEX_SLA_SECONDS", 900))
+    fallback_enabled = bool(getattr(settings, "GEMINI_FLEX_FALLBACK_TO_STANDARD", True))
+    decision = decide_on_transient_failure(
+        flex_state,
+        now=timezone.now(),
+        sla_seconds=sla_seconds,
+        fallback_enabled=fallback_enabled,
+    )
+    next_state = decision.state
+    if decision.action == "fail":
+        _persist_flex_state_and_event(case, next_state)
+        return "fail", next_state
+
+    if decision.action == "fallback":
+        ok = _persist_flex_state_and_event(
+            case,
+            next_state,
+            event_type=CaseEventType.CASE_LLM_FALLBACK_STANDARD,
+            payload={
+                "stage": stage,
+                "reason": exc.kind,
+                "status_code": exc.status_code,
+                "attempts": next_state.attempts,
+                "elapsed_seconds": int(decision.elapsed_seconds),
+            },
+        )
+        return ("fallback" if ok else "cleaned"), next_state
+
+    ok = _persist_flex_state_and_event(
+        case,
+        next_state,
+        event_type=CaseEventType.CASE_LLM_RETRY_SCHEDULED,
+        payload={
+            "stage": stage,
+            "service_tier": decision.service_tier,
+            "attempt": decision.attempt,
+            "delay_seconds": decision.delay_seconds,
+            "reason": exc.kind,
+            "status_code": exc.status_code,
+        },
+    )
+    if not ok:
+        return "cleaned", next_state
+    schedule_flex_retry(case.case_id, decision.delay_seconds)
+    return "retry", next_state
+
+
+def _reconcile_stale_authority(
+    case: Case,
+    *,
+    lock_token: uuid.UUID,
+    flex_mode: bool = False,
+    flex_state: FlexRetryState | None = None,
+) -> tuple[str, FlexRetryState | None]:
     """HD-001: descarta a resposta estagnada e refaz a reconciliação automática.
 
-    Devolve ``"cleaned"`` (abortar), ``"archived"`` (reapresentação de
-    agendamento arquivada com própria lease liberada), ``"retain"``
-    (divergência vigente) ou ``"continue"`` (extração completa, seguir para
-    sumarização).
+    Devolve ``(outcome, flex_state)`` onde ``outcome`` é ``"cleaned"``
+    (abortar), ``"archived"`` (reapresentação de agendamento arquivada com
+    própria lease liberada), ``"retain"`` (divergência vigente),
+    ``"retry"`` (retry Flex/standard agendado; liberar lease),
+    ``"fallback"`` (promovido a standard; seguir na próxima passagem) ou
+    ``"continue"`` (extração completa, seguir para sumarização).
     """
     _event, _validity = latest_confirmation_validity(case)
     if _event is not None and _validity is not None and not _validity.valid:
         record_review_invalidated(case, _event, _validity.reason)
     case.return_to_llm_extracting(user=None, role=SYSTEM_ROLE)
+    llm1_client: LlmClient | None = None
+    llm1_tier: str | None = None
+    if flex_mode:
+        assert flex_state is not None
+        flex_state, llm1_client, llm1_tier, aborted = _prepare_flex_stage(
+            case, flex_state, stage="llm1"
+        )
+        if aborted:
+            return "cleaned", flex_state
     case.start_llm_extraction(user=None, role=SYSTEM_ROLE)
-    extraction = run_llm1_extraction(case, user=None, role=SYSTEM_ROLE)
+    try:
+        extraction = run_llm1_extraction(
+            case,
+            user=None,
+            role=SYSTEM_ROLE,
+            client=llm1_client,
+            service_tier=llm1_tier,
+        )
+    except LlmError as exc:
+        if not (flex_mode and exc.transient):
+            raise
+        assert flex_state is not None
+        outcome_flex, flex_state = _handle_flex_transient_error(
+            case, flex_state, stage="llm1", exc=exc
+        )
+        if outcome_flex in ("retry", "cleaned", "fallback"):
+            return outcome_flex, flex_state
+        raise
     case.refresh_from_db()
     if case.status == CaseStatus.CLEANED:
-        return "cleaned"
+        return "cleaned", flex_state
     if extraction.has_divergence:
         logger.info(
             "process_case_pipeline: caso %s retido após reconciliação HD-001 "
             "(divergência automática vigente, sem LLM2)",
             case.case_id,
         )
-        return "retain"
+        return "retain", flex_state
     sched = archive_scheduling_repeat_after_llm1(
         case_pk=case.pk,
         lock_token=lock_token,
@@ -235,9 +457,41 @@ def _reconcile_stale_authority(case: Case, *, lock_token: uuid.UUID) -> str:
         role=SYSTEM_ROLE,
     )
     if sched.status in ("archived", "aborted"):
-        return "archived" if sched.lease_released else "cleaned"
+        return ("archived" if sched.lease_released else "cleaned"), flex_state
     case.complete_llm_extraction(user=None, role=SYSTEM_ROLE)
-    return "continue"
+    renew_case_lock(case, lock_token)
+    return "continue", flex_state
+
+
+def _dispatch_stale_authority(
+    case: Case,
+    *,
+    lock_token: uuid.UUID,
+    flex_mode: bool,
+    flex_state: FlexRetryState | None,
+) -> tuple[Literal["return", "fallback", "continue"], FlexRetryState | None, bool]:
+    """Executa reconciliação HD-001 e resolve o controle de fluxo do orquestrador."""
+    outcome, next_flex_state = _reconcile_stale_authority(
+        case,
+        lock_token=lock_token,
+        flex_mode=flex_mode,
+        flex_state=flex_state,
+    )
+    if outcome == "archived":
+        return "return", next_flex_state, True
+    if outcome == "retain":
+        if flex_mode and next_flex_state is not None:
+            _persist_flex_state_and_event(
+                case,
+                mark_flex_completed(next_flex_state),
+                flex_fallback_used=True if next_flex_state.fallback_active else None,
+            )
+        return "return", next_flex_state, False
+    if outcome in ("cleaned", "retry"):
+        return "return", next_flex_state, False
+    if outcome == "fallback":
+        return "fallback", next_flex_state, False
+    return "continue", next_flex_state, False
 
 
 def _normalize_recovery_call(
@@ -343,142 +597,259 @@ def process_case_pipeline(
             return
         _assert_confirmation_for_dispatch(case)
 
-        if case.status == CaseStatus.LLM_EXTRACTING:
-            # Etapa LLM1 + reconciliação (a self-transition tem source
-            # LLM_EXTRACTING e não re-dispara o signal de entrada).
-            case.start_llm_extraction(user=None, role=SYSTEM_ROLE)
-            extraction = run_llm1_extraction(case, user=None, role=SYSTEM_ROLE)
-            # Gate do slice 002: a chamada LLM é longa e pode retornar DEPOIS do
-            # encerramento administrativo — refresh ANTES do ramo de divergência
-            # e de ``complete_llm_extraction`` (o save full da transição
-            # ressuscitaria status/campos/lock de uma linha CLEANED).
-            case.refresh_from_db()
-            if case.status == CaseStatus.CLEANED:
-                logger.info(
-                    "process_case_pipeline: caso %s encerrado administrativamente após o "
-                    "LLM1 — abortando",
-                    case_id,
-                )
-                return
-            if extraction.has_divergence:
-                logger.info(
-                    "process_case_pipeline: caso %s retido por divergência declarado×detectado "
-                    "(sem LLM2)",
-                    case_id,
-                )
-                return
-            sched = archive_scheduling_repeat_after_llm1(
-                case_pk=case.pk,
-                lock_token=lock.token,
-                reconciled=True,
-                user=None,
-                role=SYSTEM_ROLE,
+        flex_mode = _is_flex_mode()
+        flex_state: FlexRetryState | None = None
+        if flex_mode:
+            flex_state, flex_initialized = load_or_init_flex_retry_state(
+                case.llm_execution_metadata,
+                now=timezone.now(),
             )
-            if sched.status in ("archived", "aborted"):
-                released = sched.lease_released
-                return
-            case.complete_llm_extraction(user=None, role=SYSTEM_ROLE)
-        elif case.status == CaseStatus.LLM_SUMMARIZING:
-            sched = archive_scheduling_repeat_after_llm1(
-                case_pk=case.pk,
-                lock_token=lock.token,
-                reconciled=False,
-                user=None,
-                role=SYSTEM_ROLE,
-            )
-            if sched.status in ("archived", "aborted"):
-                released = sched.lease_released
+            if flex_initialized and not _persist_flex_state_and_event(
+                case,
+                flex_state,
+                clear_fallback_used=True,
+            ):
                 return
 
-        # Sumarização (continuação da extração ou retomada pós-bypass), com
-        # reconciliação HD-001: autoridade estagnada durante a LLM2 com
-        # integridade intacta descarta a resposta e refaz LLM1 automática.
-        while True:
+        for _attempt_pass in range(2 if flex_mode else 1):
             case.refresh_from_db()
-            if case.status == CaseStatus.CLEANED:
-                logger.info(
-                    "process_case_pipeline: caso %s encerrado administrativamente antes da "
-                    "sumarização — abortando",
-                    case_id,
-                )
+            if not _is_pipeline_state(case.status):
                 return
-            case.start_llm_summarization(user=None, role=SYSTEM_ROLE)
-            evaluate_case_policies(case, user=None, role=SYSTEM_ROLE)
-            record_prior_case_lookups(case, user=None, role=SYSTEM_ROLE)
-            case.refresh_from_db()
-            if case.status == CaseStatus.CLEANED:
-                logger.info(
-                    "process_case_pipeline: caso %s encerrado administrativamente antes do "
-                    "LLM2 — abortando",
-                    case_id,
-                )
-                return
-            _assert_confirmation_for_dispatch(case)
-            pre_authority = _authority_snapshot(case)
-            stale_gate = False
-            try:
-                run_llm2_summarization(case, user=None, role=SYSTEM_ROLE)
-            except LlmPipelineError as llm2_exc:
-                if not is_gate_reason(llm2_exc.reason):
+
+            if case.status == CaseStatus.LLM_EXTRACTING:
+                llm1_client: LlmClient | None = None
+                llm1_tier: str | None = None
+                if flex_mode:
+                    assert flex_state is not None
+                    flex_state, llm1_client, llm1_tier, aborted = _prepare_flex_stage(
+                        case, flex_state, stage="llm1"
+                    )
+                    if aborted:
+                        return
+                # Etapa LLM1 + reconciliação (a self-transition tem source
+                # LLM_EXTRACTING e não re-dispara o signal de entrada).
+                case.start_llm_extraction(user=None, role=SYSTEM_ROLE)
+                try:
+                    extraction = run_llm1_extraction(
+                        case,
+                        user=None,
+                        role=SYSTEM_ROLE,
+                        client=llm1_client,
+                        service_tier=llm1_tier,
+                    )
+                except LlmError as exc:
+                    if not (flex_mode and exc.transient):
+                        raise
+                    assert flex_state is not None
+                    outcome_flex, flex_state = _handle_flex_transient_error(
+                        case, flex_state, stage="llm1", exc=exc
+                    )
+                    if outcome_flex in ("retry", "cleaned"):
+                        return
+                    if outcome_flex == "fallback":
+                        continue
                     raise
-                stale_gate = True
-            case.refresh_from_db()
-            if case.status == CaseStatus.CLEANED:
-                return
-            post_authority = _authority_snapshot(case)
-            if stale_gate or _is_new_gate_stale(pre_authority, post_authority):
-                # HD-001: resposta estagnada já descartada pela LLM2 (nunca
-                # persistida). Audita uma vez, retorna via operação nomeada e
-                # refaz a extração/reconciliação automática vigente.
-                outcome = _reconcile_stale_authority(case, lock_token=lock.token)
-                if outcome == "archived":
-                    released = True
+                # Gate do slice 002: a chamada LLM é longa e pode retornar DEPOIS do
+                # encerramento administrativo — refresh ANTES do ramo de divergência
+                # e de ``complete_llm_extraction`` (o save full da transição
+                # ressuscitaria status/campos/lock de uma linha CLEANED).
+                case.refresh_from_db()
+                if case.status == CaseStatus.CLEANED:
+                    logger.info(
+                        "process_case_pipeline: caso %s encerrado administrativamente após o "
+                        "LLM1 — abortando",
+                        case_id,
+                    )
                     return
-                if outcome in ("cleaned", "retain"):
+                if extraction.has_divergence:
+                    logger.info(
+                        "process_case_pipeline: caso %s retido por divergência declarado×detectado "
+                        "(sem LLM2)",
+                        case_id,
+                    )
+                    if flex_mode and flex_state is not None:
+                        _persist_flex_state_and_event(
+                            case,
+                            mark_flex_completed(flex_state),
+                            flex_fallback_used=True if flex_state.fallback_active else None,
+                        )
                     return
-                continue
-            # Snapshot da execução pós-LLM2 (fix-2 P1-2): capturado ANTES das
-            # checagens externas ao lock — qualquer mutação entre aqui e o
-            # atomic final diverge da linha travada e é revalidada abaixo.
-            marked_execution = has_procedure_review_marker(case)
-            execution_digests = _capture_execution_digests(case) if marked_execution else None
-            execution_authority = post_authority
-            execution_declared = get_declared_procedure_types(case)
-            _assert_confirmation_for_dispatch(case)
-            _assert_processing_complete(case)
-            # Atomic final reestruturado (slice 002, D4 FINAL): mutex da série
-            # antes do primeiro row lock, grupo ordenado por case_id,
-            # revalidação, conclusão da sumarização, tentativa de substituição
-            # médica e liberação da própria lease na MESMA transação — sem
-            # chamar resolução depois de lock incoming prévio.
-            finalization = finalize_summarization(
-                case_pk=case.pk,
-                lock_token=lock.token,
-                marked_execution=marked_execution,
-                execution_digests=execution_digests,
-                execution_authority=execution_authority,
-                execution_declared=execution_declared,
-                user=None,
-                role=SYSTEM_ROLE,
-            )
-            if finalization.status == "aborted":
-                return
-            if finalization.status == "failed":
-                raise LlmPipelineError(
-                    finalization.failure_reason or "procedure_review_incomplete",
-                    "execução estagnada (integridade) antes da transição final — "
-                    "sem encaminhamento.",
+                sched = archive_scheduling_repeat_after_llm1(
+                    case_pk=case.pk,
+                    lock_token=lock.token,
+                    reconciled=True,
+                    user=None,
+                    role=SYSTEM_ROLE,
                 )
-            if finalization.status == "stale":
-                outcome = _reconcile_stale_authority(case, lock_token=lock.token)
-                if outcome == "archived":
-                    released = True
+                if sched.status in ("archived", "aborted"):
+                    released = sched.lease_released
+                    if flex_mode and flex_state is not None and sched.status == "archived":
+                        _persist_flex_state_and_event(
+                            case,
+                            mark_flex_completed(flex_state),
+                            flex_fallback_used=True if flex_state.fallback_active else None,
+                        )
                     return
-                if outcome in ("cleaned", "retain"):
+                case.complete_llm_extraction(user=None, role=SYSTEM_ROLE)
+                renew_case_lock(case, lock.token)
+            elif case.status == CaseStatus.LLM_SUMMARIZING:
+                sched = archive_scheduling_repeat_after_llm1(
+                    case_pk=case.pk,
+                    lock_token=lock.token,
+                    reconciled=False,
+                    user=None,
+                    role=SYSTEM_ROLE,
+                )
+                if sched.status in ("archived", "aborted"):
+                    released = sched.lease_released
+                    if flex_mode and flex_state is not None and sched.status == "archived":
+                        _persist_flex_state_and_event(
+                            case,
+                            mark_flex_completed(flex_state),
+                            flex_fallback_used=True if flex_state.fallback_active else None,
+                        )
                     return
+
+            # Sumarização (continuação da extração ou retomada pós-bypass), com
+            # reconciliação HD-001: autoridade estagnada durante a LLM2 com
+            # integridade intacta descarta a resposta e refaz LLM1 automática.
+            fallback_to_next_pass = False
+            while True:
+                case.refresh_from_db()
+                if case.status == CaseStatus.CLEANED:
+                    logger.info(
+                        "process_case_pipeline: caso %s encerrado administrativamente antes da "
+                        "sumarização — abortando",
+                        case_id,
+                    )
+                    return
+                case.start_llm_summarization(user=None, role=SYSTEM_ROLE)
+                evaluate_case_policies(case, user=None, role=SYSTEM_ROLE)
+                record_prior_case_lookups(case, user=None, role=SYSTEM_ROLE)
+                case.refresh_from_db()
+                if case.status == CaseStatus.CLEANED:
+                    logger.info(
+                        "process_case_pipeline: caso %s encerrado administrativamente antes do "
+                        "LLM2 — abortando",
+                        case_id,
+                    )
+                    return
+                _assert_confirmation_for_dispatch(case)
+                pre_authority = _authority_snapshot(case)
+                llm2_client: LlmClient | None = None
+                llm2_tier: str | None = None
+                if flex_mode:
+                    assert flex_state is not None
+                    flex_state, llm2_client, llm2_tier, aborted = _prepare_flex_stage(
+                        case, flex_state, stage="llm2"
+                    )
+                    if aborted:
+                        return
+                stale_gate = False
+                try:
+                    run_llm2_summarization(
+                        case,
+                        user=None,
+                        role=SYSTEM_ROLE,
+                        client=llm2_client,
+                        service_tier=llm2_tier,
+                    )
+                except LlmPipelineError as llm2_exc:
+                    if not is_gate_reason(llm2_exc.reason):
+                        raise
+                    stale_gate = True
+                except LlmError as exc:
+                    if not (flex_mode and exc.transient):
+                        raise
+                    assert flex_state is not None
+                    outcome_flex, flex_state = _handle_flex_transient_error(
+                        case, flex_state, stage="llm2", exc=exc
+                    )
+                    if outcome_flex in ("retry", "cleaned"):
+                        return
+                    if outcome_flex == "fallback":
+                        fallback_to_next_pass = True
+                        break
+                    raise
+                case.refresh_from_db()
+                if case.status == CaseStatus.CLEANED:
+                    return
+                post_authority = _authority_snapshot(case)
+                if stale_gate or _is_new_gate_stale(pre_authority, post_authority):
+                    # HD-001: resposta estagnada já descartada pela LLM2 (nunca
+                    # persistida). Audita uma vez, retorna via operação nomeada e
+                    # refaz a extração/reconciliação automática vigente.
+                    action, flex_state, was_released = _dispatch_stale_authority(
+                        case,
+                        lock_token=lock.token,
+                        flex_mode=flex_mode,
+                        flex_state=flex_state,
+                    )
+                    if was_released:
+                        released = True
+                    if action == "return":
+                        return
+                    if action == "fallback":
+                        fallback_to_next_pass = True
+                        break
+                    continue
+                # Snapshot da execução pós-LLM2 (fix-2 P1-2): capturado ANTES das
+                # checagens externas ao lock — qualquer mutação entre aqui e o
+                # atomic final diverge da linha travada e é revalidada abaixo.
+                marked_execution = has_procedure_review_marker(case)
+                execution_digests = _capture_execution_digests(case) if marked_execution else None
+                execution_authority = post_authority
+                execution_declared = get_declared_procedure_types(case)
+                _assert_confirmation_for_dispatch(case)
+                _assert_processing_complete(case)
+                # Atomic final reestruturado (slice 002, D4 FINAL): mutex da série
+                # antes do primeiro row lock, grupo ordenado por case_id,
+                # revalidação, conclusão da sumarização, tentativa de substituição
+                # médica e liberação da própria lease na MESMA transação — sem
+                # chamar resolução depois de lock incoming prévio.
+                finalization = finalize_summarization(
+                    case_pk=case.pk,
+                    lock_token=lock.token,
+                    marked_execution=marked_execution,
+                    execution_digests=execution_digests,
+                    execution_authority=execution_authority,
+                    execution_declared=execution_declared,
+                    user=None,
+                    role=SYSTEM_ROLE,
+                )
+                if finalization.status == "aborted":
+                    return
+                if finalization.status == "failed":
+                    raise LlmPipelineError(
+                        finalization.failure_reason or "procedure_review_incomplete",
+                        "execução estagnada (integridade) antes da transição final — "
+                        "sem encaminhamento.",
+                    )
+                if finalization.status == "stale":
+                    action, flex_state, was_released = _dispatch_stale_authority(
+                        case,
+                        lock_token=lock.token,
+                        flex_mode=flex_mode,
+                        flex_state=flex_state,
+                    )
+                    if was_released:
+                        released = True
+                    if action == "return":
+                        return
+                    if action == "fallback":
+                        fallback_to_next_pass = True
+                        break
+                    continue
+                released = finalization.lease_released
+                if flex_mode and flex_state is not None:
+                    _persist_flex_state_and_event(
+                        case,
+                        mark_flex_completed(flex_state),
+                        flex_fallback_used=True if flex_state.fallback_active else None,
+                    )
+                return
+            if fallback_to_next_pass:
                 continue
-            released = finalization.lease_released
-            break
     except ReappearanceDriftError:
         # D4/AUD-01: deriva persistente após 3 tentativas — erro técnico
         # explícito, sem repetir LLM nem agendar recuperação. O rollback do

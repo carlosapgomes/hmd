@@ -906,3 +906,713 @@ def test_orchestrator_grouped_post_confirmation_mixed_records_ignored_procedures
     assert applied.payload["confirmed_group"] == "cardiologia"
     assert applied.payload["effective_procedures"] == ["cat_cardiaco"]
     assert applied.payload["ignored_procedures"] == ["art_perif"]
+
+
+# ── Slice 002 (gemini-flex-resilience, R4–R6): Flex retry & fallback ────────
+
+
+class _FlexSpyClient:
+    """Cliente fake que suporta ``with_overrides`` e roteiro de respostas/exceções."""
+
+    def __init__(
+        self,
+        outcomes: list[Any],
+        *,
+        service_tier: str = "flex",
+        timeout_seconds: int = 420,
+        log_sink: list[tuple[str, str, int]] | None = None,
+        on_complete: Any = None,
+    ) -> None:
+        self.outcomes = outcomes
+        self.service_tier = service_tier
+        self.timeout_seconds = timeout_seconds
+        self.log_sink = log_sink if log_sink is not None else []
+        self.on_complete = on_complete
+
+    def with_overrides(
+        self,
+        *,
+        service_tier: str | None = None,
+        timeout_seconds: int | None = None,
+    ) -> _FlexSpyClient:
+        return _FlexSpyClient(
+            self.outcomes,
+            service_tier=self.service_tier if service_tier is None else service_tier,
+            timeout_seconds=self.timeout_seconds if timeout_seconds is None else timeout_seconds,
+            log_sink=self.log_sink,
+            on_complete=self.on_complete,
+        )
+
+    def complete(
+        self,
+        model: str,
+        messages: Sequence[dict[str, str]],
+        *,
+        json_schema: dict[str, Any] | None = None,
+    ) -> str:
+        self.log_sink.append((model, self.service_tier, self.timeout_seconds))
+        if self.on_complete is not None:
+            self.on_complete()
+        if not self.outcomes:
+            raise AssertionError("cliente fake sem respostas agendadas")
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return str(outcome)
+
+
+@pytest.mark.django_db
+def test_schedule_flex_retry_creates_deduped_once_schedule_and_handles_race(
+    owner_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4: ``schedule_flex_retry`` cria ``Schedule.ONCE`` no cluster ``llm``
+    com nome deduplicado ``llm-flex-retry:{case_id}`` e trata ``IntegrityError``."""
+    import ast
+
+    from django.db import IntegrityError
+    from django.utils import timezone
+    from django_q.models import Schedule
+
+    from apps.pipeline.tasks import schedule_flex_retry
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("art_perif",))
+
+    assert schedule_flex_retry(case.case_id, 60) is True
+    # Chamada duplicada deduplica sem erro e mantém 1 único Schedule.
+    assert schedule_flex_retry(case.case_id, 120) is True
+
+    schedules = list(Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}"))
+    assert len(schedules) == 1
+    sched = schedules[0]
+    assert sched.schedule_type == Schedule.ONCE
+    assert sched.cluster == "llm"
+    assert sched.func == "apps.pipeline.orchestrator.process_case_pipeline"
+    parsed_args = ast.literal_eval(sched.args or "")
+    assert parsed_args == (str(case.case_id),)
+    delta = (sched.next_run - timezone.now()).total_seconds()
+    assert 30 <= delta <= 90
+
+    # Corrida simulada (IntegrityError vindo de django_q.tasks.schedule).
+    Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").delete()
+
+    def _raise_integrity(*_args: Any, **_kwargs: Any) -> Any:
+        raise IntegrityError("race simulada")
+
+    monkeypatch.setattr("django_q.tasks.schedule", _raise_integrity)
+    assert schedule_flex_retry(case.case_id, 60) is True
+
+
+@pytest.mark.django_db
+def test_flex_transient_503_in_llm1_schedules_retry_and_releases_lease(
+    owner_user: User,
+) -> None:
+    """R5: ``503`` em ``LLM1`` dentro do SLA agenda ``Schedule.ONCE``, grava
+    ``CASE_LLM_RETRY_SCHEDULED``, preserva ``LLM_EXTRACTING`` e libera lease."""
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("art_perif",))
+    spy = _FlexSpyClient(
+        [
+            LlmError("other", "503 Service Unavailable", transient=True, status_code=503),
+        ]
+    )
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        GEMINI_SERVICE_TIER="flex",
+        GEMINI_FLEX_TIMEOUT_SECONDS=420,
+        GEMINI_FLEX_SLA_SECONDS=900,
+        GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+        GEMINI_FLEX_FALLBACK_TO_STANDARD=True,
+        LLM_CLIENT_FACTORY=lambda: spy,
+        LLM1_MODEL=FAKE_MODEL_LLM1,
+        LLM2_MODEL=FAKE_MODEL_LLM2,
+    ):
+        process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.LLM_EXTRACTING
+    assert case.lock_token is None
+    assert case.locked_until is None
+    flex_meta = case.llm_execution_metadata["flex_retry"]
+    assert flex_meta["attempts"] == 1
+    assert flex_meta["standard_attempts"] == 0
+    assert flex_meta["fallback_active"] is False
+    assert flex_meta["completed"] is False
+    assert Schedule.objects.filter(
+        name=f"llm-flex-retry:{case.case_id}",
+        cluster="llm",
+        schedule_type=Schedule.ONCE,
+    ).exists()
+    events = _event_types(case)
+    assert CaseEventType.CASE_LLM_RETRY_SCHEDULED.value in events
+    assert CaseEventType.CASE_LOCK_RELEASED.value in events
+    assert CaseEventType.CASE_STATUS_FAILED.value not in events
+
+
+@pytest.mark.django_db
+def test_flex_transient_503_in_llm2_reuses_checkpoint_without_recalling_llm1(
+    owner_user: User,
+) -> None:
+    """R5: ``503`` em ``LLM2`` agenda retry em ``LLM_SUMMARIZING``; reexecução
+    reaproveita checkpoint sem rechamar ``LLM1`` e renova lease entre etapas."""
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("art_perif",))
+    spy = _FlexSpyClient(
+        [
+            json.dumps(_artifact(["art_perif"])),
+            LlmError("other", "503 Service Unavailable", transient=True, status_code=503),
+            json.dumps(_llm2_response(["art_perif"])),
+        ]
+    )
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        GEMINI_SERVICE_TIER="flex",
+        GEMINI_FLEX_TIMEOUT_SECONDS=420,
+        GEMINI_FLEX_SLA_SECONDS=900,
+        GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+        GEMINI_FLEX_FALLBACK_TO_STANDARD=True,
+        LLM_CLIENT_FACTORY=lambda: spy,
+        LLM1_MODEL=FAKE_MODEL_LLM1,
+        LLM2_MODEL=FAKE_MODEL_LLM2,
+    ):
+        # 1ª passagem: LLM1 ok, lease renovada, LLM2 falha 503 → agenda retry
+        process_case_pipeline(case.case_id)
+        case.refresh_from_db()
+        assert case.status == CaseStatus.LLM_SUMMARIZING
+        assert case.lock_token is None
+        assert CaseEventType.CASE_LOCK_RENEWED.value in _event_types(case)
+        assert Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").exists()
+
+        # Simula scheduler consumindo ONCE e disparando retomada em LLM_SUMMARIZING
+        Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").delete()
+        process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert [model for model, _tier, _timeout in spy.log_sink] == [
+        FAKE_MODEL_LLM1,
+        FAKE_MODEL_LLM2,
+        FAKE_MODEL_LLM2,
+    ]
+    assert case.llm_execution_metadata["llm1"]["service_tier"] == "flex"
+    assert case.llm_execution_metadata["llm2"]["service_tier"] == "flex"
+    assert case.llm_execution_metadata["flex_retry"]["completed"] is True
+
+
+@pytest.mark.django_db
+def test_flex_sla_exceeded_promotes_immediately_to_standard_on_same_pass(
+    owner_user: User,
+) -> None:
+    """R5: SLA excedido ao falhar promove para ``standard`` na mesma passagem
+    (sem retry Flex), grava ``CASE_LLM_FALLBACK_STANDARD`` e ``flex_fallback_used=True``."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("art_perif",))
+    # started_at há 860s (SLA=900s) → elapsed + 60 >= 900 → promoção imediata
+    case.llm_execution_metadata = {
+        "flex_retry": {
+            "started_at": (timezone.now() - timedelta(seconds=860)).isoformat(),
+            "attempts": 0,
+            "standard_attempts": 0,
+            "fallback_active": False,
+            "completed": False,
+        }
+    }
+    case.save(update_fields=["llm_execution_metadata"])
+    spy = _FlexSpyClient(
+        [
+            LlmError("other", "503 Service Unavailable", transient=True, status_code=503),
+            json.dumps(_artifact(["art_perif"])),
+            json.dumps(_llm2_response(["art_perif"])),
+        ]
+    )
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        GEMINI_SERVICE_TIER="flex",
+        GEMINI_FLEX_TIMEOUT_SECONDS=420,
+        GEMINI_FLEX_SLA_SECONDS=900,
+        GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+        GEMINI_FLEX_FALLBACK_TO_STANDARD=True,
+        LLM_CLIENT_FACTORY=lambda: spy,
+        LLM1_MODEL=FAKE_MODEL_LLM1,
+        LLM2_MODEL=FAKE_MODEL_LLM2,
+    ):
+        process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert not Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").exists()
+    assert spy.log_sink == [
+        (FAKE_MODEL_LLM1, "flex", 39),
+        (FAKE_MODEL_LLM1, "standard", 120),
+        (FAKE_MODEL_LLM2, "standard", 120),
+    ] or (
+        spy.log_sink[0][1] == "flex"
+        and spy.log_sink[1] == (FAKE_MODEL_LLM1, "standard", 120)
+        and spy.log_sink[2] == (FAKE_MODEL_LLM2, "standard", 120)
+    )
+    assert case.llm_execution_metadata["flex_fallback_used"] is True
+    assert case.llm_execution_metadata["llm1"]["service_tier"] == "standard"
+    assert case.llm_execution_metadata["llm2"]["service_tier"] == "standard"
+    assert case.llm_execution_metadata["flex_retry"]["completed"] is True
+    assert _event_types(case).count(CaseEventType.CASE_LLM_FALLBACK_STANDARD.value) == 1
+
+
+@pytest.mark.django_db
+def test_flex_post_fallback_allows_exactly_one_short_standard_retry_then_fails(
+    owner_user: User,
+) -> None:
+    """R5: após fallback para ``standard``, 1ª falha agenda 1 retry curto (30s)
+    e 2ª falha transita imediatamente para ``FAILED``."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("art_perif",))
+    case.llm_execution_metadata = {
+        "flex_retry": {
+            "started_at": (timezone.now() - timedelta(seconds=950)).isoformat(),
+            "attempts": 2,
+            "standard_attempts": 0,
+            "fallback_active": True,
+            "completed": False,
+        }
+    }
+    case.save(update_fields=["llm_execution_metadata"])
+    spy = _FlexSpyClient(
+        [
+            LlmError("timeout", "timeout em standard", transient=True),
+            LlmError("other", "503 novamente", transient=True, status_code=503),
+        ]
+    )
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        GEMINI_SERVICE_TIER="flex",
+        GEMINI_FLEX_TIMEOUT_SECONDS=420,
+        GEMINI_FLEX_SLA_SECONDS=900,
+        GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+        GEMINI_FLEX_FALLBACK_TO_STANDARD=True,
+        LLM_CLIENT_FACTORY=lambda: spy,
+        LLM1_MODEL=FAKE_MODEL_LLM1,
+        LLM2_MODEL=FAKE_MODEL_LLM2,
+    ):
+        # 1ª falha em standard → 1 retry curto de 30s
+        process_case_pipeline(case.case_id)
+        case.refresh_from_db()
+        assert case.status == CaseStatus.LLM_EXTRACTING
+        assert case.llm_execution_metadata["flex_retry"]["standard_attempts"] == 1
+        sched = Schedule.objects.get(name=f"llm-flex-retry:{case.case_id}")
+        delta = (sched.next_run - timezone.now()).total_seconds()
+        assert 10 <= delta <= 45
+
+        # 2ª falha em standard → FAILED imediato
+        sched.delete()
+        process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.FAILED
+    assert case.lock_token is None
+
+
+@pytest.mark.django_db
+def test_flex_respects_cleaned_on_transient_error(owner_user: User) -> None:
+    """R5: se o caso for encerrado em ``CLEANED`` durante chamada Flex que falha
+    com 503, não agenda retry nem altera estado."""
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("art_perif",))
+
+    def _close_in_flight() -> None:
+        case.refresh_from_db()
+        case.administratively_close(
+            user=owner_user,
+            role="admin",
+            reason_code="other",
+            reason_text="encerrado durante chamada flex",
+            lock_snapshot={"had_lock": False},
+        )
+
+    spy = _FlexSpyClient(
+        [LlmError("other", "503", transient=True, status_code=503)],
+        on_complete=_close_in_flight,
+    )
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        GEMINI_SERVICE_TIER="flex",
+        LLM_CLIENT_FACTORY=lambda: spy,
+        LLM1_MODEL=FAKE_MODEL_LLM1,
+        LLM2_MODEL=FAKE_MODEL_LLM2,
+    ):
+        process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.CLEANED
+    assert not Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").exists()
+    assert CaseEventType.CASE_LLM_RETRY_SCHEDULED.value not in _event_types(case)
+
+
+@pytest.mark.django_db
+def test_flex_permanent_400_fails_immediately_without_retry(owner_user: User) -> None:
+    """R6: erro permanente (``transient=False``, ex. 400) em Flex falha imediato."""
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("art_perif",))
+    spy = _FlexSpyClient(
+        [LlmError("other", "Erro da API Gemini (status=400).", transient=False, status_code=400)]
+    )
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        GEMINI_SERVICE_TIER="flex",
+        LLM_CLIENT_FACTORY=lambda: spy,
+        LLM1_MODEL=FAKE_MODEL_LLM1,
+        LLM2_MODEL=FAKE_MODEL_LLM2,
+    ):
+        process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.FAILED
+    assert not Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").exists()
+    assert CaseEventType.CASE_LLM_RETRY_SCHEDULED.value not in _event_types(case)
+    assert CaseEventType.CASE_LLM_FALLBACK_STANDARD.value not in _event_types(case)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("provider", "service_tier"),
+    [
+        ("openrouter", ""),
+        ("gemini", ""),
+        ("gemini", "standard"),
+    ],
+)
+def test_non_flex_mode_503_fails_immediately_legacy_behavior(
+    owner_user: User,
+    provider: str,
+    service_tier: str,
+) -> None:
+    """R6: fora do modo Flex, erro transitório 503 mantém falha imediata para ``FAILED``."""
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    case = _make_llm_extracting_case(owner=owner_user, declared=("art_perif",))
+    spy = _FlexSpyClient(
+        [LlmError("other", "503", transient=True, status_code=503)],
+        service_tier=service_tier or "standard",
+    )
+
+    with override_settings(
+        LLM_PROVIDER=provider,
+        GEMINI_SERVICE_TIER=service_tier,
+        LLM_CLIENT_FACTORY=lambda: spy,
+        LLM1_MODEL=FAKE_MODEL_LLM1,
+        LLM2_MODEL=FAKE_MODEL_LLM2,
+    ):
+        process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.FAILED
+    assert not Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").exists()
+    assert CaseEventType.CASE_LLM_RETRY_SCHEDULED.value not in _event_types(case)
+
+
+def _make_confirmed_grouped_case(
+    *,
+    owner: User,
+    nir: User,
+    declared_group: str = "cardiologia",
+) -> Case:
+    from apps.cases.models import ActorType, CaseEvent
+    from apps.cases.procedure_review import (
+        PROCEDURE_REVIEW_VERSION,
+        anonymized_text_digest_for_case,
+        pseudonym_map_digest_for_case,
+        source_fingerprint_for_case,
+    )
+
+    case = _make_grouped_extracting_case(owner=owner, declared_group=declared_group)
+    review = CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_GATE_PROCEDURE_DIVERGENCE,
+        actor_type=ActorType.SYSTEM,
+        actor=None,
+        actor_role=SYSTEM_ROLE,
+        payload={
+            "declared_group": declared_group,
+            "classification": {"art_perif": "missing_declaration"},
+            "source_fingerprint": source_fingerprint_for_case(case),
+            "anonymized_text_digest": anonymized_text_digest_for_case(case),
+            "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+        },
+    )
+    CaseEvent.objects.create(
+        case=case,
+        event_type=CaseEventType.CASE_PROCEDURE_REVIEW_CONFIRMED,
+        actor_type=ActorType.USER,
+        actor=nir,
+        actor_role="nir",
+        payload={
+            "version": PROCEDURE_REVIEW_VERSION,
+            "review_event_id": review.pk,
+            "previous_declared_group": declared_group,
+            "confirmed_group": declared_group,
+            "selection_changed": False,
+            "justification": "Mantido grupo confirmado.",
+            "source_fingerprint": source_fingerprint_for_case(case),
+            "anonymized_text_digest": anonymized_text_digest_for_case(case),
+            "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+        },
+    )
+    return case
+
+
+def _supersede_confirmation(case: Case, *, declared_group: str = "cardiologia") -> None:
+    from apps.cases.models import ActorType, CaseEvent
+    from apps.cases.procedure_review import (
+        anonymized_text_digest_for_case,
+        pseudonym_map_digest_for_case,
+        source_fingerprint_for_case,
+    )
+
+    CaseEvent.objects.create(
+        case_id=case.case_id,
+        event_type=CaseEventType.CASE_GATE_PROCEDURE_DIVERGENCE,
+        actor_type=ActorType.SYSTEM,
+        actor=None,
+        actor_role=SYSTEM_ROLE,
+        payload={
+            "declared_group": declared_group,
+            "classification": {"cat_cardiaco": "not_detected"},
+            "source_fingerprint": source_fingerprint_for_case(case),
+            "anonymized_text_digest": anonymized_text_digest_for_case(case),
+            "pseudonym_map_digest": pseudonym_map_digest_for_case(case),
+        },
+    )
+
+
+@pytest.mark.django_db
+def test_flex_hd001_transient_503_schedules_retry_and_resumes_with_lease_renewal(
+    owner_user: User,
+) -> None:
+    """HD-001 em Flex: ``503`` na re-extração agenda retry e libera lease;
+    retomada conclui e renova lease entre etapas."""
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    nir = User.objects.create_user(username="nir-flex-hd001-retry", password="x")
+    with override_settings(STORAGES=_MEMORY_STORAGES):
+        case = _make_confirmed_grouped_case(owner=owner_user, nir=nir)
+        log_sink: list[tuple[str, str, int]] = []
+
+        def _on_call() -> None:
+            if len(log_sink) == 2:
+                # Durante a LLM2 inicial, a revisão confirmada é superada (HD-001).
+                _supersede_confirmation(case)
+
+        spy = _FlexSpyClient(
+            [
+                json.dumps(_artifact(["cat_cardiaco", "art_perif"])),  # LLM1 confirmada
+                json.dumps(_llm2_response(["cat_cardiaco"])),  # LLM2 descartada (HD-001)
+                LlmError("other", "503 Service Unavailable", transient=True, status_code=503),
+                json.dumps(_artifact(["cat_cardiaco"])),  # retomada em LLM_EXTRACTING
+                json.dumps(_llm2_response(["cat_cardiaco"])),  # LLM2 final
+            ],
+            log_sink=log_sink,
+            on_complete=_on_call,
+        )
+
+        with override_settings(
+            LLM_PROVIDER="gemini",
+            GEMINI_SERVICE_TIER="flex",
+            GEMINI_FLEX_TIMEOUT_SECONDS=420,
+            GEMINI_FLEX_SLA_SECONDS=900,
+            GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+            GEMINI_FLEX_FALLBACK_TO_STANDARD=True,
+            LLM_CLIENT_FACTORY=lambda: spy,
+            LLM1_MODEL=FAKE_MODEL_LLM1,
+            LLM2_MODEL=FAKE_MODEL_LLM2,
+        ):
+            process_case_pipeline(case.case_id)
+            case.refresh_from_db()
+            assert case.status == CaseStatus.LLM_EXTRACTING
+            assert case.lock_token is None
+            assert case.llm_execution_metadata["flex_retry"]["attempts"] == 1
+            assert case.llm_execution_metadata["flex_retry"]["completed"] is False
+            assert Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").exists()
+
+            Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").delete()
+            process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert case.llm_execution_metadata["flex_retry"]["completed"] is True
+    assert [model for model, _tier, _timeout in log_sink] == [
+        FAKE_MODEL_LLM1,
+        FAKE_MODEL_LLM2,
+        FAKE_MODEL_LLM1,
+        FAKE_MODEL_LLM1,
+        FAKE_MODEL_LLM2,
+    ]
+    assert _event_types(case).count(CaseEventType.CASE_LOCK_RENEWED.value) == 2
+
+
+@pytest.mark.django_db
+def test_flex_hd001_reevaluates_sla_before_llm1_falls_back_to_standard_and_renews_lease(
+    owner_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HD-001 em Flex reavalia SLA antes de ``LLM1``, promove a ``standard`` no ``503``
+    para rodar imediatamente na Passagem 1 e renova lease após ``complete_llm_extraction``."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+    from django_q.models import Schedule
+
+    from apps.pipeline.llm import LlmError
+
+    nir = User.objects.create_user(username="nir-flex-hd001-fb", password="x")
+    base_now = timezone.now()
+    clock = {"now": base_now}
+    monkeypatch.setattr("apps.pipeline.orchestrator.timezone.now", lambda: clock["now"])
+
+    with override_settings(STORAGES=_MEMORY_STORAGES):
+        case = _make_confirmed_grouped_case(owner=owner_user, nir=nir)
+        case.llm_execution_metadata = {
+            "flex_retry": {
+                "started_at": (base_now - timedelta(seconds=800)).isoformat(),
+                "attempts": 0,
+                "standard_attempts": 0,
+                "fallback_active": False,
+                "completed": False,
+            }
+        }
+        case.save(update_fields=["llm_execution_metadata"])
+        log_sink: list[tuple[str, str, int]] = []
+
+        def _on_call() -> None:
+            if len(log_sink) == 2:
+                _supersede_confirmation(case)
+                # Simula 60s gastos em LLM2: remaining_sla cai de 100s para 40s.
+                clock["now"] = base_now + timedelta(seconds=60)
+
+        spy = _FlexSpyClient(
+            [
+                json.dumps(_artifact(["cat_cardiaco", "art_perif"])),  # LLM1 inicial (flex 100s)
+                json.dumps(_llm2_response(["cat_cardiaco"])),  # LLM2 descartada (HD-001)
+                LlmError("other", "503 Service Unavailable", transient=True, status_code=503),
+                json.dumps(_artifact(["cat_cardiaco"])),  # Passagem 1 LLM1 em standard
+                json.dumps(_llm2_response(["cat_cardiaco"])),  # Passagem 1 LLM2 em standard
+            ],
+            log_sink=log_sink,
+            on_complete=_on_call,
+        )
+
+        with override_settings(
+            LLM_PROVIDER="gemini",
+            GEMINI_SERVICE_TIER="flex",
+            GEMINI_FLEX_TIMEOUT_SECONDS=420,
+            GEMINI_FLEX_SLA_SECONDS=900,
+            GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+            GEMINI_FLEX_FALLBACK_TO_STANDARD=True,
+            LLM_CLIENT_FACTORY=lambda: spy,
+            LLM1_MODEL=FAKE_MODEL_LLM1,
+            LLM2_MODEL=FAKE_MODEL_LLM2,
+        ):
+            process_case_pipeline(case.case_id)
+
+    case.refresh_from_db()
+    assert case.status == CaseStatus.AWAITING_DOCTOR
+    assert not Schedule.objects.filter(name=f"llm-flex-retry:{case.case_id}").exists()
+    # A 3ª chamada (HD-001 LLM1) reavaliou o SLA para 40s, diferente de LLM2 (100s).
+    assert log_sink[1] == (FAKE_MODEL_LLM2, "flex", 100)
+    assert log_sink[2] == (FAKE_MODEL_LLM1, "flex", 40)
+    assert log_sink[3] == (FAKE_MODEL_LLM1, "standard", 120)
+    assert log_sink[4] == (FAKE_MODEL_LLM2, "standard", 120)
+    assert case.llm_execution_metadata["flex_fallback_used"] is True
+    assert case.llm_execution_metadata["flex_retry"]["completed"] is True
+    assert _event_types(case).count(CaseEventType.CASE_LOCK_RENEWED.value) == 2
+    assert _event_types(case).count(CaseEventType.CASE_LLM_FALLBACK_STANDARD.value) == 1
+
+
+@pytest.mark.django_db
+def test_flex_hd001_success_in_same_pass_renews_lease_and_retain_marks_completed(
+    owner_user: User,
+) -> None:
+    """HD-001 em Flex: sucesso renova lease após ``complete_llm_extraction``, e
+    ``outcome='retain'`` marca ``flex_retry.completed=True``."""
+    nir = User.objects.create_user(username="nir-flex-hd001-ret", password="x")
+    with override_settings(STORAGES=_MEMORY_STORAGES):
+        # Parte A: sucesso direto na reconciliação HD-001 (renova lease para o 2º LLM2)
+        case_ok = _make_confirmed_grouped_case(owner=owner_user, nir=nir)
+        log_ok: list[tuple[str, str, int]] = []
+        spy_ok = _FlexSpyClient(
+            [
+                json.dumps(_artifact(["cat_cardiaco", "art_perif"])),
+                json.dumps(_llm2_response(["cat_cardiaco"])),
+                json.dumps(_artifact(["cat_cardiaco"])),
+                json.dumps(_llm2_response(["cat_cardiaco"])),
+            ],
+            log_sink=log_ok,
+            on_complete=lambda: _supersede_confirmation(case_ok) if len(log_ok) == 2 else None,
+        )
+        with override_settings(
+            LLM_PROVIDER="gemini",
+            GEMINI_SERVICE_TIER="flex",
+            LLM_CLIENT_FACTORY=lambda: spy_ok,
+            LLM1_MODEL=FAKE_MODEL_LLM1,
+            LLM2_MODEL=FAKE_MODEL_LLM2,
+        ):
+            process_case_pipeline(case_ok.case_id)
+        case_ok.refresh_from_db()
+        assert case_ok.status == CaseStatus.AWAITING_DOCTOR
+        assert _event_types(case_ok).count(CaseEventType.CASE_LOCK_RENEWED.value) == 2
+
+        # Parte B: HD-001 resulta em divergência (outcome='retain') → completed=True
+        case_ret = _make_confirmed_grouped_case(owner=owner_user, nir=nir)
+        log_ret: list[tuple[str, str, int]] = []
+        spy_ret = _FlexSpyClient(
+            [
+                json.dumps(_artifact(["cat_cardiaco", "art_perif"])),
+                json.dumps(_llm2_response(["cat_cardiaco"])),
+                json.dumps(_artifact(["nefrostomia"])),
+            ],
+            log_sink=log_ret,
+            on_complete=lambda: _supersede_confirmation(case_ret) if len(log_ret) == 2 else None,
+        )
+        with override_settings(
+            LLM_PROVIDER="gemini",
+            GEMINI_SERVICE_TIER="flex",
+            LLM_CLIENT_FACTORY=lambda: spy_ret,
+            LLM1_MODEL=FAKE_MODEL_LLM1,
+            LLM2_MODEL=FAKE_MODEL_LLM2,
+        ):
+            process_case_pipeline(case_ret.case_id)
+        case_ret.refresh_from_db()
+        assert case_ret.status == CaseStatus.LLM_EXTRACTING
+        assert case_ret.manual_review_required is True
+        assert case_ret.llm_execution_metadata["flex_retry"]["completed"] is True

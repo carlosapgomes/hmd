@@ -390,3 +390,19 @@ def test_event_detail_lines_sem_recomendacao_and_applied_outcomes() -> None:
         "Conjunto em análise: Cateterismo cardíaco.",
         "Detecção automática registrada: Cateterismo cardíaco.",
     ]
+
+
+def test_flex_retry_and_fallback_event_types_labels_and_badges() -> None:
+    """Slice 002 (gemini-flex-resilience, R1): novos eventos possuem rótulo pt-BR e badge."""
+    assert (
+        event_label(CaseEventType.CASE_LLM_RETRY_SCHEDULED)
+        == "Nova tentativa de análise agendada (Flex)"
+    )
+    assert (
+        event_label(CaseEventType.CASE_LLM_FALLBACK_STANDARD)
+        == "Fallback automático para tier padrão"
+    )
+    assert CaseEventType.CASE_LLM_RETRY_SCHEDULED in EVENT_BADGE_CSS
+    assert CaseEventType.CASE_LLM_FALLBACK_STANDARD in EVENT_BADGE_CSS
+    assert event_badge_css(CaseEventType.CASE_LLM_RETRY_SCHEDULED) != "text-bg-danger"
+    assert event_badge_css(CaseEventType.CASE_LLM_FALLBACK_STANDARD) != "text-bg-danger"

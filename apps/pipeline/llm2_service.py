@@ -32,6 +32,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from django.conf import settings
 from django.db import transaction
 from pydantic import ValidationError as PydanticValidationError
 
@@ -55,6 +56,7 @@ from apps.cases.procedure_review import (
 )
 from apps.cases.procedures import get_declared_procedure_types
 from apps.llm.services import build_case_prompts, prompt_usage
+from apps.pipeline.flex_retry import resolve_effective_service_tier
 from apps.pipeline.json_parser import LlmJsonParseError, decode_llm_json_object
 from apps.pipeline.llm import (
     LlmClient,
@@ -456,6 +458,8 @@ def run_llm2_summarization(
     *,
     user: User | None = None,
     role: str = "system",
+    client: LlmClient | None = None,
+    service_tier: str | None = None,
 ) -> Llm2SummarizationResult:
     """Executa a sumarização LLM2 ponta a ponta para o caso (R1 — sem transições).
 
@@ -527,11 +531,21 @@ def run_llm2_summarization(
         for procedure_type, entry in policy_result.items()
         if entry.get("recommendation") == "sem_recomendacao"
     )
-    client = get_llm_client()
+    active_client = client if client is not None else get_llm_client()
+    if client is None and service_tier is not None:
+        with_overrides = getattr(active_client, "with_overrides", None)
+        if callable(with_overrides):
+            active_client = with_overrides(service_tier=service_tier)
     model = resolve_stage_model("llm2")
     provider = resolve_llm_provider()
+    effective_service_tier = resolve_effective_service_tier(
+        active_client,
+        provider=provider,
+        configured_gemini_tier=str(getattr(settings, "GEMINI_SERVICE_TIER", "") or ""),
+        service_tier=service_tier,
+    )
     validated, retry_used = _call_with_corrective_retry(
-        client,
+        active_client,
         model,
         messages,
         json_schema,
@@ -611,7 +625,7 @@ def run_llm2_summarization(
                 else {}
             )
             metadata["provider"] = provider
-            metadata["llm2"] = {"model": model, "service_tier": "standard"}
+            metadata["llm2"] = {"model": model, "service_tier": effective_service_tier}
             locked.summary_text = validated.summary_text
             locked.suggested_action = suggested_action
             locked.llm_execution_metadata = metadata

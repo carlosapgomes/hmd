@@ -107,6 +107,35 @@ def enqueue_case_pipeline(case_id: uuid.UUID) -> None:
     )
 
 
+def flex_retry_schedule_name(case_id: uuid.UUID | str) -> str:
+    """Nome determinístico do agendamento de retry Flex por caso."""
+    return f"llm-flex-retry:{case_id}"
+
+
+def schedule_flex_retry(case_id: uuid.UUID | str, delay_seconds: int) -> bool:
+    """Agenda retry não-bloqueante ONCE no cluster ``llm`` (deduplicado)."""
+    from django_q.models import Schedule
+    from django_q.tasks import schedule as q_schedule
+
+    name = flex_retry_schedule_name(case_id)
+    if Schedule.objects.filter(name=name, func=RECOVERY_FUNC).exists():
+        logger.info("llm_flex_retry_deduped caso=%s", case_id)
+        return True
+    try:
+        q_schedule(
+            RECOVERY_FUNC,
+            str(case_id),
+            schedule_type=Schedule.ONCE,
+            next_run=timezone.now() + timedelta(seconds=max(1, int(delay_seconds))),
+            name=name,
+            cluster=LLM_CLUSTER,
+        )
+    except IntegrityError:
+        logger.info("llm_flex_retry_raced caso=%s", case_id)
+        return True
+    return True
+
+
 def recovery_schedule_name(case_id: uuid.UUID, confirmation_event_id: int) -> str:
     """Nome do recovery por caso+confirmação (deduplicação sem residual).
 

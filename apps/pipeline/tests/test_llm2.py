@@ -932,3 +932,33 @@ def test_llm2_does_not_write_execution_metadata_when_cleaned(owner_user: User) -
     assert case.status == CaseStatus.CLEANED
     assert case.summary_text == ""
     assert case.llm_execution_metadata == initial_meta
+
+
+@pytest.mark.django_db
+def test_llm2_accepts_optional_client_and_service_tier_and_records_effective_tier(
+    owner_user: User,
+) -> None:
+    """Slice 002 (R3): client e service_tier opcionais gravam service_tier efetivo."""
+    case = _make_llm_summarizing_case(owner=owner_user)
+    fake = ScriptedLlmClient([json.dumps(_llm2_response())])
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        LLM2_MODEL="",
+        GEMINI_MODEL="gemini-2.5-flash",
+    ):
+        run_llm2_summarization(
+            case,
+            user=None,
+            role=SYSTEM_ROLE,
+            client=fake,
+            service_tier="flex",
+        )
+
+    case.refresh_from_db()
+    assert len(fake.calls) == 1
+    assert case.llm_execution_metadata["provider"] == "gemini"
+    assert case.llm_execution_metadata["llm2"] == {
+        "model": "gemini-2.5-flash",
+        "service_tier": "flex",
+    }

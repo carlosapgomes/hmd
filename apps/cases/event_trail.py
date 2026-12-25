@@ -117,6 +117,9 @@ EVENT_LABELS: dict[str, str] = {
     CaseEventType.CASE_PROCEDURE_REVIEW_INVALIDATED: "Confirmação desconsiderada",
     CaseEventType.CASE_PROCEDURE_REPROCESS_ENQUEUE_FAILED: ("Falha ao enfileirar reprocessamento"),
     CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO: "Sem recomendação aberta no grupo",
+    # Resiliência Flex do pipeline LLM (gemini-flex-resilience, slice 002).
+    CaseEventType.CASE_LLM_RETRY_SCHEDULED: "Nova tentativa de análise agendada (Flex)",
+    CaseEventType.CASE_LLM_FALLBACK_STANDARD: "Fallback automático para tier padrão",
 }
 
 # Categoria do badge por tipo (R1) — cobertura COMPLETA do enum.
@@ -185,6 +188,8 @@ EVENT_BADGE_CSS: dict[str, str] = {
     # operacional observável — vermelho pelo payload/sufixo, como os demais.
     CaseEventType.CASE_PROCEDURE_REPROCESS_ENQUEUE_FAILED: BADGE_FAILURE,
     CaseEventType.CASE_PROCEDURE_SEM_RECOMENDACAO: BADGE_ATTENTION,
+    CaseEventType.CASE_LLM_RETRY_SCHEDULED: BADGE_SYSTEM,
+    CaseEventType.CASE_LLM_FALLBACK_STANDARD: BADGE_ATTENTION,
 }
 
 

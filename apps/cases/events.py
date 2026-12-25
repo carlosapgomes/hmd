@@ -245,6 +245,19 @@ class CaseEventType(models.TextChoices):
         "Pedido marcado como independente pelo NIR",
     )
 
+    # Resiliência Flex do pipeline LLM (change gemini-flex-resilience,
+    # slice 002, D3/D4): agendamento de retry não-bloqueante (Schedule.ONCE)
+    # e promoção automática para o tier padrão ao esgotar SLA. Payloads
+    # estritamente técnicos (tentativa, delay, motivo/status HTTP — sem PHI).
+    CASE_LLM_RETRY_SCHEDULED = (
+        "CASE_LLM_RETRY_SCHEDULED",
+        "Nova tentativa de análise agendada (Flex)",
+    )
+    CASE_LLM_FALLBACK_STANDARD = (
+        "CASE_LLM_FALLBACK_STANDARD",
+        "Fallback automático para tier padrão",
+    )
+
 
 def case_status_event_type(state: str) -> str:
     """Resolve o tipo canônico do evento de transição para o estado-alvo.

@@ -26,7 +26,7 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from openai import OpenAI
 
-from apps.pipeline.llm import LlmError, map_google_genai_error
+from apps.pipeline.llm import LlmError, map_google_genai_error, resolve_llm_provider
 
 # Instrução da transcrição: fidelidade literal, sem resumo/interpretação.
 _TRANSCRIPTION_INSTRUCTION = (
@@ -34,10 +34,6 @@ _TRANSCRIPTION_INSTRUCTION = (
     "estrutura em linhas e parágrafos. Não resuma, não interprete e não "
     "acrescente conteúdo que não esteja na imagem."
 )
-
-
-def _active_provider() -> str:
-    return str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
 
 
 def ensure_vision_ready() -> None:
@@ -58,7 +54,7 @@ def ensure_vision_ready() -> None:
             "VISION_MODEL não configurada (ambiente) — defina o modelo de OCR "
             "antes de transcrever anexos.",
         )
-    provider = _active_provider()
+    provider = resolve_llm_provider()
     if provider == "openrouter":
         if not settings.OPENROUTER_API_KEY:
             raise LlmError(
@@ -93,7 +89,7 @@ def transcribe_image(image_bytes: bytes, content_type: str) -> str:
             (rate_limit/network/timeout/invalid_response/other).
     """
     ensure_vision_ready()
-    if _active_provider() == "gemini":
+    if resolve_llm_provider() == "gemini":
         return _transcribe_image_gemini(image_bytes, content_type)
     return _transcribe_image_openrouter(image_bytes, content_type)
 

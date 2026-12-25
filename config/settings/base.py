@@ -13,6 +13,15 @@ from dotenv import load_dotenv
 
 from config.settings._secrets import secret_from_env
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Lê flag booleana de env preservando ``default`` quando ausente/vazia."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("true", "1", "yes")
+
+
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 # Carrega variáveis locais de .env sem sobrescrever o ambiente do processo.
@@ -230,6 +239,10 @@ CASE_LOCK_LEASE_SECONDS = int(os.environ.get("CASE_LOCK_LEASE_SECONDS", "300"))
 # CASE_LOCK_LEASE_SECONDS_DOCTOR = 3600, mesmo valor do ats-web em produção).
 # Contextos sem variante (``worker``/``scheduler_confirm``) seguem o default.
 CASE_LOCK_LEASE_SECONDS_DOCTOR = int(os.environ.get("CASE_LOCK_LEASE_SECONDS_DOCTOR", "3600"))
+# Lease dedicada do worker LLM (change gemini-flex-resilience, slice 001/D1):
+# deve superar GEMINI_FLEX_TIMEOUT_SECONDS (420s) para que uma chamada Flex não
+# perca a lease no meio da execução (default 600s).
+CASE_LOCK_LEASE_SECONDS_LLM = int(os.environ.get("CASE_LOCK_LEASE_SECONDS_LLM", "600"))
 
 # Intake do relatório NIR (change intake-batch-semantics, slice 001, design D3):
 # limites do ENVIO EM LOTE — cada PDF é o relatório de um paciente (um caso por
@@ -406,6 +419,10 @@ GEMINI_API_KEY = (
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")
 GEMINI_THINKING_LEVEL = os.environ.get("GEMINI_THINKING_LEVEL", "").strip().lower()
 GEMINI_STANDARD_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_STANDARD_TIMEOUT_SECONDS", "120"))
+GEMINI_SERVICE_TIER = os.environ.get("GEMINI_SERVICE_TIER", "").strip().lower()
+GEMINI_FLEX_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_FLEX_TIMEOUT_SECONDS", "420"))
+GEMINI_FLEX_SLA_SECONDS = int(os.environ.get("GEMINI_FLEX_SLA_SECONDS", "900"))
+GEMINI_FLEX_FALLBACK_TO_STANDARD = _env_bool("GEMINI_FLEX_FALLBACK_TO_STANDARD", True)
 LLM1_MODEL = os.environ.get("LLM1_MODEL", "")
 LLM2_MODEL = os.environ.get("LLM2_MODEL", "")
 LLM_TIMEOUT_SECONDS = int(os.environ.get("LLM_TIMEOUT_SECONDS", "120"))
@@ -471,6 +488,10 @@ LLM_RUN_TASKS_INLINE = os.environ.get("LLM_RUN_TASKS_INLINE", "true").lower() in
 # cluster ``attachments`` (slice 002 do change 10 — OCR externo por página com
 # teto de páginas, 2 workers/timeout 900s/retry 960s) por
 # ``Q_CLUSTER_NAME=attachments`` (produção: mesmo worker do worker-llm).
+Q_CLUSTER_LLM_WORKERS = int(os.environ.get("Q_CLUSTER_LLM_WORKERS", "4"))
+Q_CLUSTER_LLM_TIMEOUT = int(os.environ.get("Q_CLUSTER_LLM_TIMEOUT", "1080"))
+Q_CLUSTER_LLM_RETRY = int(os.environ.get("Q_CLUSTER_LLM_RETRY", "1200"))
+
 Q_CLUSTER = {
     "name": "hmd",
     "orm": "default",
@@ -490,9 +511,9 @@ Q_CLUSTER = {
             "retry": 360,
         },
         "llm": {
-            "workers": 1,
-            "timeout": 900,
-            "retry": 960,
+            "workers": Q_CLUSTER_LLM_WORKERS,
+            "timeout": Q_CLUSTER_LLM_TIMEOUT,
+            "retry": Q_CLUSTER_LLM_RETRY,
         },
         # Anexos (slice 002 — OCR externo com a SDK da OpenRouter): chamadas
         # por página com timeout LLM_TIMEOUT_SECONDS e teto de páginas por

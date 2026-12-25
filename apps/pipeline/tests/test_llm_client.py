@@ -531,7 +531,15 @@ def _patch_genai(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestResolveStageModelAndDefaultFactory:
-    """R3: resolução por estágio e dispatch da factory default."""
+    """R3: resolução de provedor, por estágio e dispatch da factory default."""
+
+    def test_resolve_llm_provider_normalizes_and_defaults_to_openrouter(self) -> None:
+        with override_settings(LLM_PROVIDER="  GeMiNi  "):
+            assert llm_module.resolve_llm_provider() == "gemini"
+        with override_settings(LLM_PROVIDER=""):
+            assert llm_module.resolve_llm_provider() == ""
+        with override_settings(LLM_PROVIDER=None):
+            assert llm_module.resolve_llm_provider() == "openrouter"
 
     def test_resolve_stage_model_openrouter_does_not_fallback_to_gemini(self) -> None:
         with override_settings(
@@ -684,32 +692,106 @@ class TestGoogleGenAIClient:
             thinking_level=genai_types.ThinkingLevel.HIGH
         )
 
-    def test_with_overrides_returns_new_standard_instance_preserving_credential_and_thinking(
+    def test_with_overrides_supports_standard_flex_and_empty_preserving_credential_and_thinking(
         self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_genai(monkeypatch)
+        FakeGenAIClientSDK.script = [
+            SimpleNamespace(text="ok-std"),
+            SimpleNamespace(text="ok-flex"),
+            SimpleNamespace(text="ok-empty"),
+        ]
+        with override_settings(
+            GEMINI_API_KEY="gem-key",
+            GEMINI_THINKING_LEVEL="low",
+            GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+            GEMINI_FLEX_TIMEOUT_SECONDS=420,
+            GEMINI_SERVICE_TIER="flex",
+        ):
+            base_client = llm_module.GoogleGenAIClient()
+
+        assert base_client.service_tier == "flex"
+        assert FakeGenAIClientSDK.instances[0].http_options == {"timeout": 420000}
+
+        overridden_std = base_client.with_overrides(service_tier="standard", timeout_seconds=30)
+        assert overridden_std is not base_client
+        assert overridden_std.service_tier == "standard"
+        assert FakeGenAIClientSDK.instances[1].api_key == "gem-key"
+        assert FakeGenAIClientSDK.instances[1].http_options == {"timeout": 30000}
+
+        overridden_std.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+        config_std = FakeGenAIClientSDK.instances[1].calls[0]["config"]
+        assert config_std.thinking_config == genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.LOW
+        )
+        assert config_std.service_tier == genai_types.ServiceTier.STANDARD
+
+        overridden_flex = overridden_std.with_overrides(service_tier="flex", timeout_seconds=200)
+        assert overridden_flex.service_tier == "flex"
+        assert FakeGenAIClientSDK.instances[2].http_options == {"timeout": 200000}
+        overridden_flex.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+        config_flex = FakeGenAIClientSDK.instances[2].calls[0]["config"]
+        assert config_flex.service_tier == genai_types.ServiceTier.FLEX
+        assert config_flex.thinking_config == genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.LOW
+        )
+
+        overridden_empty = overridden_flex.with_overrides(service_tier="", timeout_seconds=90)
+        assert overridden_empty.service_tier == ""
+        assert FakeGenAIClientSDK.instances[3].http_options == {"timeout": 90000}
+        overridden_empty.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+        config_empty = FakeGenAIClientSDK.instances[3].calls[0]["config"]
+        assert config_empty.service_tier is None
+        assert config_empty.thinking_config == genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.LOW
+        )
+
+        with pytest.raises(ValueError):
+            base_client.with_overrides(service_tier="priority")
+
+    @pytest.mark.parametrize(
+        ("configured_tier", "expected_tier", "expected_timeout_ms", "expected_cfg_tier"),
+        [
+            ("", "", 120000, None),
+            ("standard", "standard", 120000, genai_types.ServiceTier.STANDARD),
+            ("flex", "flex", 420000, genai_types.ServiceTier.FLEX),
+        ],
+    )
+    def test_service_tier_defaults_timeout_and_config(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        configured_tier: str,
+        expected_tier: str,
+        expected_timeout_ms: int,
+        expected_cfg_tier: genai_types.ServiceTier | None,
     ) -> None:
         _patch_genai(monkeypatch)
         FakeGenAIClientSDK.script = [SimpleNamespace(text="ok")]
         with override_settings(
             GEMINI_API_KEY="gem-key",
-            GEMINI_THINKING_LEVEL="low",
+            GEMINI_THINKING_LEVEL="",
+            GEMINI_SERVICE_TIER=configured_tier,
             GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+            GEMINI_FLEX_TIMEOUT_SECONDS=420,
         ):
-            base_client = llm_module.GoogleGenAIClient()
+            client = llm_module.GoogleGenAIClient()
 
-        overridden = base_client.with_overrides(service_tier="standard", timeout_seconds=30)
-        assert overridden is not base_client
-        assert FakeGenAIClientSDK.instances[1].api_key == "gem-key"
-        assert FakeGenAIClientSDK.instances[1].http_options == {"timeout": 30000}
+        assert client.service_tier == expected_tier
+        assert FakeGenAIClientSDK.instances[0].http_options == {"timeout": expected_timeout_ms}
 
-        overridden.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
-        config = FakeGenAIClientSDK.instances[1].calls[0]["config"]
-        assert config.thinking_config == genai_types.ThinkingConfig(
-            thinking_level=genai_types.ThinkingLevel.LOW
-        )
-        assert config.service_tier is None
+        client.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+        config = FakeGenAIClientSDK.instances[0].calls[0]["config"]
+        if expected_cfg_tier is None:
+            assert config is None or config.service_tier is None
+        else:
+            assert config is not None
+            assert config.service_tier == expected_cfg_tier
 
-        with pytest.raises(ValueError):
-            base_client.with_overrides(service_tier="flex")
+    def test_invalid_service_tier_raises_value_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _patch_genai(monkeypatch)
+        with override_settings(GEMINI_API_KEY="gem-key"):
+            with pytest.raises(ValueError):
+                llm_module.GoogleGenAIClient(service_tier="priority")
 
     @pytest.mark.parametrize("empty_text", [None, "", "   \n\t "])
     def test_empty_response_raises_invalid_response(

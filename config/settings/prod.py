@@ -12,6 +12,8 @@ voltar a ser por-processo.
 """
 
 import os
+from collections.abc import Mapping
+from typing import Any
 
 from django.core.exceptions import ImproperlyConfigured
 
@@ -104,6 +106,54 @@ if _gemini_timeout <= 0:
     raise ImproperlyConfigured(
         "GEMINI_STANDARD_TIMEOUT_SECONDS deve ser maior que zero em produção."
     )
+
+_VALID_GEMINI_SERVICE_TIERS = frozenset({"", "standard", "flex"})
+_gemini_service_tier: str = GEMINI_SERVICE_TIER  # noqa: F405
+if _gemini_service_tier not in _VALID_GEMINI_SERVICE_TIERS:
+    raise ImproperlyConfigured(
+        f"GEMINI_SERVICE_TIER inválido em produção: {_gemini_service_tier!r} "
+        "(valores aceitos: '', 'standard', 'flex')."
+    )
+
+_gemini_flex_timeout: int = GEMINI_FLEX_TIMEOUT_SECONDS  # noqa: F405
+if _gemini_flex_timeout <= 0:
+    raise ImproperlyConfigured("GEMINI_FLEX_TIMEOUT_SECONDS deve ser maior que zero em produção.")
+
+_gemini_flex_sla: int = GEMINI_FLEX_SLA_SECONDS  # noqa: F405
+if _gemini_flex_sla <= 0:
+    raise ImproperlyConfigured("GEMINI_FLEX_SLA_SECONDS deve ser maior que zero em produção.")
+
+_case_lock_lease_llm: int = CASE_LOCK_LEASE_SECONDS_LLM  # noqa: F405
+if _gemini_service_tier == "flex" and _case_lock_lease_llm <= _gemini_flex_timeout:
+    raise ImproperlyConfigured(
+        "CASE_LOCK_LEASE_SECONDS_LLM deve ser maior que GEMINI_FLEX_TIMEOUT_SECONDS "
+        "quando GEMINI_SERVICE_TIER='flex' em produção."
+    )
+
+
+def _validate_q_cluster_retry(cluster_name: str, cfg: Mapping[str, Any]) -> None:
+    timeout = cfg.get("timeout")
+    retry = cfg.get("retry")
+    if (
+        isinstance(timeout, int)
+        and not isinstance(timeout, bool)
+        and isinstance(retry, int)
+        and not isinstance(retry, bool)
+        and retry <= timeout
+    ):
+        raise ImproperlyConfigured(
+            f"Q_CLUSTER ({cluster_name}) exige retry > timeout em produção "
+            f"(retry={retry}, timeout={timeout})."
+        )
+
+
+_q_cluster: Mapping[str, Any] = Q_CLUSTER  # noqa: F405
+_validate_q_cluster_retry("base", _q_cluster)
+_alt_clusters = _q_cluster.get("ALT_CLUSTERS")
+if isinstance(_alt_clusters, Mapping):
+    for _cluster_name, _cluster_cfg in _alt_clusters.items():
+        if isinstance(_cluster_cfg, Mapping):
+            _validate_q_cluster_retry(f"ALT_CLUSTERS.{_cluster_name}", _cluster_cfg)
 
 # Processamento do intake (change intake-nir-upload, slice 003, R4): em
 # produção o default é enfileirar no cluster pdf — nunca processar inline sem

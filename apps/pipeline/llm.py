@@ -45,6 +45,7 @@ LlmErrorKind = Literal[
 ]
 
 _GEMINI_TRANSIENT_SERVER_CODES = frozenset({500, 502, 503, 504})
+_VALID_GEMINI_SERVICE_TIERS = frozenset({"", "standard", "flex"})
 
 
 class _UnsetType:
@@ -276,9 +277,9 @@ class OpenRouterClient:
 
 
 class GoogleGenAIClient:
-    """Cliente oficial ``google-genai`` em modo ``standard`` (R4)."""
+    """Cliente oficial ``google-genai`` com suporte a ``standard`` e ``flex``."""
 
-    service_tier: Literal["standard"]
+    service_tier: Literal["", "standard", "flex"]
 
     def __init__(
         self,
@@ -296,15 +297,20 @@ class GoogleGenAIClient:
                 "chave do Gemini antes de usar o cliente.",
             )
 
-        if service_tier is not None and service_tier != "standard":
+        raw_tier = (
+            getattr(settings, "GEMINI_SERVICE_TIER", "") if service_tier is None else service_tier
+        )
+        normalized_tier = str(raw_tier or "").strip().lower()
+        if normalized_tier not in _VALID_GEMINI_SERVICE_TIERS:
             raise ValueError(
-                f"service_tier={service_tier!r} não suportado na Fase 1 (apenas 'standard')."
+                f"service_tier={service_tier!r} inválido (valores aceitos: '', 'standard', 'flex')."
             )
 
         if isinstance(timeout_seconds, _UnsetType):
-            resolved_timeout: int | None = getattr(
-                settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", None
-            )
+            if normalized_tier == "flex":
+                resolved_timeout: int | None = getattr(settings, "GEMINI_FLEX_TIMEOUT_SECONDS", 420)
+            else:
+                resolved_timeout = getattr(settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", None)
         else:
             resolved_timeout = timeout_seconds
 
@@ -316,7 +322,7 @@ class GoogleGenAIClient:
         self._api_key = resolved_api_key
         self._timeout_seconds = resolved_timeout
         self._thinking_level = str(raw_thinking or "").strip().lower()
-        self.service_tier = "standard"
+        self.service_tier = cast(Literal["", "standard", "flex"], normalized_tier)
 
         client_kwargs: dict[str, Any] = {"api_key": resolved_api_key}
         if resolved_timeout is not None:
@@ -330,16 +336,13 @@ class GoogleGenAIClient:
         timeout_seconds: int | None = None,
     ) -> GoogleGenAIClient:
         """Retorna nova instância preservando credencial e ``thinking_level``."""
-        if service_tier is not None and service_tier != "standard":
-            raise ValueError(
-                f"service_tier={service_tier!r} não suportado na Fase 1 (apenas 'standard')."
-            )
+        resolved_tier = self.service_tier if service_tier is None else service_tier
         resolved_timeout = self._timeout_seconds if timeout_seconds is None else timeout_seconds
         return GoogleGenAIClient(
             api_key=self._api_key,
             timeout_seconds=resolved_timeout,
             thinking_level=self._thinking_level,
-            service_tier="standard",
+            service_tier=resolved_tier,
         )
 
     def complete(
@@ -380,6 +383,8 @@ class GoogleGenAIClient:
             config_kwargs["thinking_config"] = genai_types.ThinkingConfig(
                 thinking_level=genai_types.ThinkingLevel(self._thinking_level.upper())
             )
+        if self.service_tier:
+            config_kwargs["service_tier"] = self.service_tier
 
         config = genai_types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
 
@@ -411,6 +416,14 @@ class GoogleGenAIClient:
         return content
 
 
+def resolve_llm_provider() -> str:
+    """Retorna o provedor LLM ativo normalizado a partir de ``settings.LLM_PROVIDER``."""
+    raw = getattr(settings, "LLM_PROVIDER", "openrouter")
+    if raw is None:
+        return "openrouter"
+    return str(raw).strip().lower()
+
+
 def resolve_stage_model(stage: Literal["llm1", "llm2"]) -> str:
     """Resolve ``LLM1_MODEL``/``LLM2_MODEL`` com fallback a ``GEMINI_MODEL``.
 
@@ -427,8 +440,7 @@ def resolve_stage_model(stage: Literal["llm1", "llm2"]) -> str:
     if model:
         return model
 
-    provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
-    if provider == "gemini":
+    if resolve_llm_provider() == "gemini":
         return str(getattr(settings, "GEMINI_MODEL", "") or "").strip()
     return ""
 
@@ -444,7 +456,7 @@ def create_openrouter_client() -> LlmClient:
 
 def create_default_llm_client() -> LlmClient:
     """Cria o cliente padrão conforme ``settings.LLM_PROVIDER``."""
-    provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
+    provider = resolve_llm_provider()
     if provider == "openrouter":
         return create_openrouter_client()
     if provider == "gemini":

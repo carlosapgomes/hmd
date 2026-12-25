@@ -519,3 +519,77 @@ def test_verify_gemini_error_marks_only_attachment_failed(
     assert len(_events_of_type(case, _FAILED)) == 1
     assert _events_of_type(case, _PROCESSED) == []
     assert case.status == CaseStatus.NEW
+
+
+@pytest.mark.django_db
+def test_verify_forces_standard_tier_when_client_is_flex(
+    owner_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 (gemini-flex-resilience): cliente em ``flex`` é sobrescrito para ``standard``."""
+    case = _make_case(owner=owner_user)
+    attachment = _make_attachment(case, owner=owner_user)
+
+    sdk_instances: list[dict[str, Any]] = []
+
+    class _SpyGenAI:
+        def __init__(self, *, api_key: str, http_options: dict[str, Any] | None = None) -> None:
+            record: dict[str, Any] = {
+                "api_key": api_key,
+                "http_options": http_options,
+                "calls": [],
+            }
+            sdk_instances.append(record)
+            self.models = type(
+                "_Models",
+                (),
+                {
+                    "generate_content": staticmethod(
+                        lambda **kw: (
+                            record["calls"].append(kw)
+                            or type("_Resp", (), {"text": _response(PatientMatch.MATCH)})()
+                        )
+                    )
+                },
+            )()
+
+    monkeypatch.setattr(llm_module.genai, "Client", _SpyGenAI)
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        GEMINI_MODEL="gemini-2.5-flash",
+        LLM1_MODEL="",
+        GEMINI_API_KEY="gem-key",
+        GEMINI_SERVICE_TIER="flex",
+        GEMINI_FLEX_TIMEOUT_SECONDS=420,
+        GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+    ):
+        verify_attachment(case, attachment)
+
+    assert len(sdk_instances) == 2
+    assert sdk_instances[0]["http_options"] == {"timeout": 420000}
+    assert sdk_instances[0]["calls"] == []
+    assert sdk_instances[1]["http_options"] == {"timeout": 120000}
+    assert len(sdk_instances[1]["calls"]) == 1
+    cfg = sdk_instances[1]["calls"][0]["config"]
+    assert cfg.service_tier == "standard"
+
+    attachment.refresh_from_db()
+    assert attachment.status == AttachmentStatus.PROCESSED
+    assert attachment.patient_match == PatientMatch.MATCH
+
+
+@pytest.mark.django_db
+def test_verify_preserves_flex_fake_without_with_overrides(owner_user: User) -> None:
+    """R4: fakes simples sem ``with_overrides`` continuam funcionando normalmente."""
+    case = _make_case(owner=owner_user)
+    attachment = _make_attachment(case, owner=owner_user)
+    fake = ScriptedLlmClient([_response(PatientMatch.MATCH)])
+    fake.service_tier = "flex"  # type: ignore[attr-defined]
+
+    _run(case, attachment, fake)
+
+    assert len(fake.calls) == 1
+    attachment.refresh_from_db()
+    assert attachment.status == AttachmentStatus.PROCESSED
+    assert attachment.patient_match == PatientMatch.MATCH

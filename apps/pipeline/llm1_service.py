@@ -35,7 +35,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from django.conf import settings
 from django.db import transaction
 from pydantic import ValidationError as PydanticValidationError
 
@@ -78,6 +77,7 @@ from apps.pipeline.llm import (
     LlmClient,
     LlmPipelineError,
     get_llm_client,
+    resolve_llm_provider,
     resolve_stage_model,
 )
 from apps.pipeline.procedure_reconciliation import (
@@ -622,7 +622,7 @@ def run_llm1_extraction(
         }
         client = get_llm_client()
         model = resolve_stage_model("llm1")
-        provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
+        provider = resolve_llm_provider()
         validated, retry_used = _call_with_corrective_retry(
             client, model, messages, json_schema, schema_model
         )

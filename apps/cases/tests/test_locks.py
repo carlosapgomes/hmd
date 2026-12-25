@@ -814,3 +814,43 @@ def test_expire_stale_locks_por_status(nir_user: User, doctor_user: User) -> Non
 
     # Idempotente: nada mais a expirar.
     assert locks.expire_stale_locks_for_statuses([CaseStatus.AWAITING_DOCTOR]) == 0
+
+
+@pytest.mark.django_db
+def test_lease_por_contexto_worker_llm(
+    nir_user: User,
+    doctor_user: User,
+    settings: Any,
+) -> None:
+    """R2 (gemini-flex-resilience): ``worker_llm`` usa ``CASE_LOCK_LEASE_SECONDS_LLM``."""
+    from apps.cases import locks
+
+    assert locks._CONTEXT_LEASE_SETTINGS["worker_llm"] == "CASE_LOCK_LEASE_SECONDS_LLM"
+    assert settings.CASE_LOCK_LEASE_SECONDS_LLM == 600
+
+    case = _create_case(nir_user)
+    lock = claim_case_lock(case, user=None, context="worker_llm", role="system")
+    case.refresh_from_db()
+    assert _lease_seconds(case) == 600
+
+    renewed = renew_case_lock(case, lock.token)
+    case.refresh_from_db()
+    assert renewed.token == lock.token
+    assert _lease_seconds(case) == 600
+
+    settings.CASE_LOCK_LEASE_SECONDS_LLM = 720
+    other_case = _create_case(nir_user)
+    claim_case_lock(other_case, user=None, context="worker_llm", role="system")
+    other_case.refresh_from_db()
+    assert _lease_seconds(other_case) == 720
+
+    # Demais contextos preservados.
+    doctor_case = _create_case(nir_user)
+    claim_case_lock(doctor_case, user=doctor_user, context=DOCTOR_CONTEXT, role=DOCTOR_ROLE)
+    doctor_case.refresh_from_db()
+    assert _lease_seconds(doctor_case) == settings.CASE_LOCK_LEASE_SECONDS_DOCTOR
+
+    scheduler_case = _create_case(nir_user)
+    claim_case_lock(scheduler_case, user=None, context="scheduler_confirm", role="scheduler")
+    scheduler_case.refresh_from_db()
+    assert _lease_seconds(scheduler_case) == settings.CASE_LOCK_LEASE_SECONDS

@@ -328,8 +328,10 @@ services:
     profiles: ["workers"]
     restart: unless-stopped
     stop_grace_period: 40s
-    # Limite de memória (fase 2, D3): pipeline LLM1/LLM2 (1 worker no
-    # cluster), env-tunável no host.
+    # Limite de memória (fase 2, D3): pipeline LLM1/LLM2 (I/O-bound),
+    # env-tunável no host. NOTA operacional: ao subir Q_CLUSTER_LLM_WORKERS para 4
+    # (default do cluster llm), monitore o consumo e ajuste WORKER_LLM_MEM_LIMIT
+    # (ex.: 1024m) no .env de produção.
     mem_limit: ${WORKER_LLM_MEM_LIMIT:-512m}
     command: python manage.py qcluster --settings=config.settings.prod
     volumes:
@@ -360,6 +362,14 @@ services:
       GEMINI_MODEL: ${GEMINI_MODEL:-}
       GEMINI_THINKING_LEVEL: ${GEMINI_THINKING_LEVEL:-}
       GEMINI_STANDARD_TIMEOUT_SECONDS: ${GEMINI_STANDARD_TIMEOUT_SECONDS:-120}
+      GEMINI_SERVICE_TIER: ${GEMINI_SERVICE_TIER:-}
+      GEMINI_FLEX_TIMEOUT_SECONDS: ${GEMINI_FLEX_TIMEOUT_SECONDS:-420}
+      GEMINI_FLEX_SLA_SECONDS: ${GEMINI_FLEX_SLA_SECONDS:-900}
+      GEMINI_FLEX_FALLBACK_TO_STANDARD: ${GEMINI_FLEX_FALLBACK_TO_STANDARD:-true}
+      CASE_LOCK_LEASE_SECONDS_LLM: ${CASE_LOCK_LEASE_SECONDS_LLM:-600}
+      Q_CLUSTER_LLM_WORKERS: ${Q_CLUSTER_LLM_WORKERS:-4}
+      Q_CLUSTER_LLM_TIMEOUT: ${Q_CLUSTER_LLM_TIMEOUT:-1080}
+      Q_CLUSTER_LLM_RETRY: ${Q_CLUSTER_LLM_RETRY:-1200}
       # Reapresentação (slice 001, R5): flag + janela nova com passthrough.
       CASE_REAPPEARANCE_ENABLED: ${CASE_REAPPEARANCE_ENABLED:-false}
       CASE_REAPPEARANCE_WINDOW_DAYS: ${CASE_REAPPEARANCE_WINDOW_DAYS:-15}

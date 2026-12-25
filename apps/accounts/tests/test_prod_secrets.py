@@ -1202,3 +1202,197 @@ def test_compose_and_env_example_document_gemini_egress() -> None:
     assert "GEMINI_API_KEY_FILE" in env_example
     assert "GEMINI_THINKING_LEVEL" in env_example
     assert "GEMINI_STANDARD_TIMEOUT_SECONDS" in env_example
+
+
+# ── Slice 001 (gemini-flex-resilience): Flex, Q_CLUSTER e lease worker_llm ──
+
+
+class TestGeminiFlexAndQClusterSettings:
+    """R1 (gemini-flex-resilience): defaults em base.py e fail-closed em prod.py."""
+
+    def test_base_flex_and_q_cluster_defaults_and_normalization(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        for var in (
+            "GEMINI_SERVICE_TIER",
+            "GEMINI_FLEX_TIMEOUT_SECONDS",
+            "GEMINI_FLEX_SLA_SECONDS",
+            "GEMINI_FLEX_FALLBACK_TO_STANDARD",
+            "CASE_LOCK_LEASE_SECONDS_LLM",
+            "Q_CLUSTER_LLM_WORKERS",
+            "Q_CLUSTER_LLM_TIMEOUT",
+            "Q_CLUSTER_LLM_RETRY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        base = _import_base()
+        assert base.GEMINI_SERVICE_TIER == ""
+        assert base.GEMINI_FLEX_TIMEOUT_SECONDS == 420
+        assert base.GEMINI_FLEX_SLA_SECONDS == 900
+        assert base.GEMINI_FLEX_FALLBACK_TO_STANDARD is True
+        assert base.CASE_LOCK_LEASE_SECONDS_LLM == 600
+        assert base.Q_CLUSTER_LLM_WORKERS == 4
+        assert base.Q_CLUSTER_LLM_TIMEOUT == 1080
+        assert base.Q_CLUSTER_LLM_RETRY == 1200
+        assert base.Q_CLUSTER["ALT_CLUSTERS"]["llm"] == {
+            "workers": 4,
+            "timeout": 1080,
+            "retry": 1200,
+        }
+
+        monkeypatch.setenv("GEMINI_SERVICE_TIER", "  FlEx ")
+        monkeypatch.setenv("GEMINI_FLEX_FALLBACK_TO_STANDARD", "false")
+        base_flex = _import_base()
+        assert base_flex.GEMINI_SERVICE_TIER == "flex"
+        assert base_flex.GEMINI_FLEX_FALLBACK_TO_STANDARD is False
+
+    @pytest.mark.parametrize(
+        "env_overrides",
+        [
+            {"GEMINI_SERVICE_TIER": "priority"},
+            {"GEMINI_SERVICE_TIER": "batch"},
+            {"GEMINI_FLEX_TIMEOUT_SECONDS": "0"},
+            {"GEMINI_FLEX_TIMEOUT_SECONDS": "-10"},
+            {"GEMINI_FLEX_SLA_SECONDS": "0"},
+            {"GEMINI_FLEX_SLA_SECONDS": "-5"},
+            {"Q_CLUSTER_LLM_TIMEOUT": "1200", "Q_CLUSTER_LLM_RETRY": "1200"},
+            {"Q_CLUSTER_LLM_TIMEOUT": "1200", "Q_CLUSTER_LLM_RETRY": "900"},
+            {
+                "GEMINI_SERVICE_TIER": "flex",
+                "GEMINI_FLEX_TIMEOUT_SECONDS": "420",
+                "CASE_LOCK_LEASE_SECONDS_LLM": "420",
+            },
+            {
+                "GEMINI_SERVICE_TIER": "flex",
+                "GEMINI_FLEX_TIMEOUT_SECONDS": "420",
+                "CASE_LOCK_LEASE_SECONDS_LLM": "300",
+            },
+        ],
+    )
+    def test_prod_rejects_invalid_flex_and_q_cluster_settings(
+        self, monkeypatch: pytest.MonkeyPatch, env_overrides: dict[str, str]
+    ) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        _set_minimal_prod_env(monkeypatch)
+        monkeypatch.setenv("DJANGO_SECRET_KEY", PROD_SECRET_KEY)
+        for var in (
+            "LLM_PROVIDER",
+            "GEMINI_THINKING_LEVEL",
+            "GEMINI_STANDARD_TIMEOUT_SECONDS",
+            "GEMINI_SERVICE_TIER",
+            "GEMINI_FLEX_TIMEOUT_SECONDS",
+            "GEMINI_FLEX_SLA_SECONDS",
+            "CASE_LOCK_LEASE_SECONDS_LLM",
+            "Q_CLUSTER_LLM_WORKERS",
+            "Q_CLUSTER_LLM_TIMEOUT",
+            "Q_CLUSTER_LLM_RETRY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        for k, v in env_overrides.items():
+            monkeypatch.setenv(k, v)
+
+        _import_base()
+        with pytest.raises(ImproperlyConfigured):
+            _import_prod()
+
+    def test_prod_rejects_base_or_alt_cluster_retry_le_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        _set_minimal_prod_env(monkeypatch)
+        monkeypatch.setenv("DJANGO_SECRET_KEY", PROD_SECRET_KEY)
+        base = _import_base()
+        monkeypatch.setitem(base.Q_CLUSTER["ALT_CLUSTERS"]["pdf"], "retry", 180)
+        with pytest.raises(ImproperlyConfigured):
+            _import_prod()
+
+        base = _import_base()
+        monkeypatch.setitem(base.Q_CLUSTER, "retry", 900)
+        with pytest.raises(ImproperlyConfigured):
+            _import_prod()
+
+    @pytest.mark.parametrize(
+        ("tier", "lease"),
+        [
+            ("", "300"),
+            ("standard", "300"),
+            ("flex", "600"),
+        ],
+    )
+    def test_prod_accepts_valid_flex_settings(
+        self, monkeypatch: pytest.MonkeyPatch, tier: str, lease: str
+    ) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        _set_minimal_prod_env(monkeypatch)
+        monkeypatch.setenv("DJANGO_SECRET_KEY", PROD_SECRET_KEY)
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        monkeypatch.setenv("GEMINI_SERVICE_TIER", tier)
+        monkeypatch.setenv("CASE_LOCK_LEASE_SECONDS_LLM", lease)
+        monkeypatch.setenv("GEMINI_FLEX_TIMEOUT_SECONDS", "420")
+        monkeypatch.setenv("GEMINI_FLEX_SLA_SECONDS", "900")
+        monkeypatch.setenv("Q_CLUSTER_LLM_TIMEOUT", "1080")
+        monkeypatch.setenv("Q_CLUSTER_LLM_RETRY", "1200")
+
+        _import_base()
+        prod = _import_prod()
+        assert prod.GEMINI_SERVICE_TIER == tier
+        assert prod.CASE_LOCK_LEASE_SECONDS_LLM == int(lease)
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker compose indisponível")
+def test_compose_worker_llm_receives_flex_and_q_cluster_envs(tmp_path: Path) -> None:
+    """R5: worker-llm recebe passthrough das envs Flex, lease e Q_CLUSTER."""
+    env = _compose_env(_create_secret_dummies(tmp_path))
+    env.update(
+        {
+            "LLM_PROVIDER": "gemini",
+            "GEMINI_SERVICE_TIER": "flex",
+            "GEMINI_FLEX_TIMEOUT_SECONDS": "420",
+            "GEMINI_FLEX_SLA_SECONDS": "900",
+            "GEMINI_FLEX_FALLBACK_TO_STANDARD": "false",
+            "CASE_LOCK_LEASE_SECONDS_LLM": "600",
+            "Q_CLUSTER_LLM_WORKERS": "4",
+            "Q_CLUSTER_LLM_TIMEOUT": "1080",
+            "Q_CLUSTER_LLM_RETRY": "1200",
+        }
+    )
+
+    blocks = _render_service_blocks(env)
+    llm_block = blocks["worker-llm"]
+    assert _env_value(llm_block, "GEMINI_SERVICE_TIER") == "flex"
+    assert _env_value(llm_block, "GEMINI_FLEX_TIMEOUT_SECONDS") == "420"
+    assert _env_value(llm_block, "GEMINI_FLEX_SLA_SECONDS") == "900"
+    assert _env_value(llm_block, "GEMINI_FLEX_FALLBACK_TO_STANDARD") == "false"
+    assert _env_value(llm_block, "CASE_LOCK_LEASE_SECONDS_LLM") == "600"
+    assert _env_value(llm_block, "Q_CLUSTER_LLM_WORKERS") == "4"
+    assert _env_value(llm_block, "Q_CLUSTER_LLM_TIMEOUT") == "1080"
+    assert _env_value(llm_block, "Q_CLUSTER_LLM_RETRY") == "1200"
+
+    for other in ("web", "worker-pdf", "worker-anonymization", "worker-attachments", "migrate"):
+        block_text = "\n".join(blocks[other])
+        assert "GEMINI_SERVICE_TIER:" not in block_text, other
+        assert "CASE_LOCK_LEASE_SECONDS_LLM:" not in block_text, other
+        assert "Q_CLUSTER_LLM_WORKERS:" not in block_text, other
+
+
+def test_compose_and_env_example_document_flex_and_mem_limit_note() -> None:
+    """R5: compose e .env.example documentam envs Flex e nota de WORKER_LLM_MEM_LIMIT."""
+    compose = _deploy_artifact(COMPOSE_FILE)
+    env_example = _deploy_artifact(".env.example")
+    for name in (
+        "GEMINI_SERVICE_TIER",
+        "GEMINI_FLEX_TIMEOUT_SECONDS",
+        "GEMINI_FLEX_SLA_SECONDS",
+        "GEMINI_FLEX_FALLBACK_TO_STANDARD",
+        "CASE_LOCK_LEASE_SECONDS_LLM",
+        "Q_CLUSTER_LLM_WORKERS",
+        "Q_CLUSTER_LLM_TIMEOUT",
+        "Q_CLUSTER_LLM_RETRY",
+    ):
+        assert name in compose
+        assert name in env_example
+    assert "WORKER_LLM_MEM_LIMIT" in compose
+    assert "WORKER_LLM_MEM_LIMIT" in env_example
+    assert "Q_CLUSTER_LLM_WORKERS" in compose
+    assert "Q_CLUSTER_LLM_WORKERS" in env_example

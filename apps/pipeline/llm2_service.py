@@ -32,7 +32,6 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from django.conf import settings
 from django.db import transaction
 from pydantic import ValidationError as PydanticValidationError
 
@@ -61,6 +60,7 @@ from apps.pipeline.llm import (
     LlmClient,
     LlmPipelineError,
     get_llm_client,
+    resolve_llm_provider,
     resolve_stage_model,
 )
 from apps.pipeline.prior_case import PriorCaseSummary, lookup_prior_case_context
@@ -529,7 +529,7 @@ def run_llm2_summarization(
     )
     client = get_llm_client()
     model = resolve_stage_model("llm2")
-    provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
+    provider = resolve_llm_provider()
     validated, retry_used = _call_with_corrective_retry(
         client,
         model,

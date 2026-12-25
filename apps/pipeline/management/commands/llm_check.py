@@ -21,10 +21,15 @@ from __future__ import annotations
 import time
 from typing import Any, Literal
 
-from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 
-from apps.pipeline.llm import LlmClient, LlmError, get_llm_client, resolve_stage_model
+from apps.pipeline.llm import (
+    LlmClient,
+    LlmError,
+    get_llm_client,
+    resolve_llm_provider,
+    resolve_stage_model,
+)
 
 # Aliases aceitos por ``--models`` → estágios e settings do modelo de cada estágio.
 STAGE_BY_ALIAS: dict[str, Literal["llm1", "llm2"]] = {
@@ -66,7 +71,7 @@ class Command(BaseCommand):
                 f"Aliases desconhecidos em --models: {', '.join(unknown)} (use l1, l2)."
             )
 
-        provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
+        provider = resolve_llm_provider()
         client: LlmClient | None = None
         failures = 0
         for alias in aliases:

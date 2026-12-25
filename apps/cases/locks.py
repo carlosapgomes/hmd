@@ -74,6 +74,7 @@ _LOCK_FIELDS = (
 # que sobrescreve a lease default. Contexto desconhecido usa o default.
 _CONTEXT_LEASE_SETTINGS: dict[str, str] = {
     "doctor_decision": "CASE_LOCK_LEASE_SECONDS_DOCTOR",
+    "worker_llm": "CASE_LOCK_LEASE_SECONDS_LLM",
 }
 
 

@@ -60,6 +60,7 @@ PROD_SECRET_KEY = "chave-de-teste-de-producao"
 PROD_DATABASE_URL = "postgres://build:build@localhost/build"
 SECRET_FILE_NAMES = (
     "app_db_password",
+    "gemini_api_key",
     "migrator_db_password",
     "openrouter_api_key",
     "secret_key",
@@ -280,6 +281,7 @@ def _compose_env(dummies: dict[str, str]) -> dict[str, str]:
     return {
         **os.environ,
         "APP_DB_PASSWORD_FILE": dummies["app_db_password"],
+        "GEMINI_API_KEY_FILE": dummies["gemini_api_key"],
         "MIGRATOR_DB_PASSWORD_FILE": dummies["migrator_db_password"],
         "OPENROUTER_API_KEY_FILE": dummies["openrouter_api_key"],
         "SECRET_KEY_FILE": dummies["secret_key"],
@@ -386,11 +388,13 @@ def test_compose_config_uses_secret_files(tmp_path: Path) -> None:
     assert f"file: {dummies['migrator_db_password']}" in rendered
     assert f"file: {dummies['superuser_password']}" in rendered
     assert f"file: {dummies['openrouter_api_key']}" in rendered
+    assert f"file: {dummies['gemini_api_key']}" in rendered
     assert "/run/secrets/secret_key" in rendered
     assert "/run/secrets/app_db_password" in rendered
     assert "/run/secrets/migrator_db_password" in rendered
     assert "/run/secrets/superuser_password" in rendered
     assert "/run/secrets/openrouter_api_key" in rendered
+    assert "/run/secrets/gemini_api_key" in rendered
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="docker compose indisponível")
@@ -1030,3 +1034,171 @@ def test_compose_web_intake_enabled_stays_fail_closed(tmp_path: Path) -> None:
 
     assert _env_value(web, "INTAKE_ENABLED") == "false"
     assert "INTAKE_ENABLED: ${INTAKE_ENABLED:-false}" in _deploy_artifact(COMPOSE_FILE)
+
+
+# ── Slice 001 (google-genai-provider): settings Gemini, fail-closed e secret ──
+
+_GEMINI_ENV_RE = re.compile(r"\b(LLM_PROVIDER|GEMINI[A-Z0-9_]*|GOOGLE_API_KEY):")
+
+
+def _gemini_env_names(lines: list[str]) -> list[str]:
+    return [match.group(1) for line in lines if (match := _GEMINI_ENV_RE.search(line)) is not None]
+
+
+class TestGeminiSettingsAndProdValidation:
+    """R2: defaults em base.py, precedência GEMINI_API_KEY e fail-closed em prod.py."""
+
+    def test_base_gemini_defaults_and_normalization(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        for var in (
+            "LLM_PROVIDER",
+            "GEMINI_API_KEY_FILE",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GEMINI_MODEL",
+            "GEMINI_THINKING_LEVEL",
+            "GEMINI_STANDARD_TIMEOUT_SECONDS",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        base = _import_base()
+        assert base.LLM_PROVIDER == "openrouter"
+        assert base.GEMINI_API_KEY == ""
+        assert base.GEMINI_MODEL == ""
+        assert base.GEMINI_THINKING_LEVEL == ""
+        assert base.GEMINI_STANDARD_TIMEOUT_SECONDS == 120
+        assert base.LLM_CLIENT_FACTORY == "apps.pipeline.llm.create_default_llm_client"
+
+        monkeypatch.setenv("LLM_PROVIDER", "  GeMiNi ")
+        monkeypatch.setenv("GEMINI_THINKING_LEVEL", "  MeDiUm ")
+        base_norm = _import_base()
+        assert base_norm.LLM_PROVIDER == "gemini"
+        assert base_norm.GEMINI_THINKING_LEVEL == "medium"
+
+    def test_gemini_api_key_precedence_file_over_gemini_over_google(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        secret_file = tmp_path / "gemini_api_key"
+        secret_file.write_text("chave-do-arquivo\n")
+        monkeypatch.setenv("GEMINI_API_KEY_FILE", str(secret_file))
+        monkeypatch.setenv("GEMINI_API_KEY", "chave-gemini-env")
+        monkeypatch.setenv("GOOGLE_API_KEY", "chave-google-env")
+
+        assert _import_base().GEMINI_API_KEY == "chave-do-arquivo"
+
+        monkeypatch.delenv("GEMINI_API_KEY_FILE", raising=False)
+        assert _import_base().GEMINI_API_KEY == "chave-gemini-env"
+
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        assert _import_base().GEMINI_API_KEY == "chave-google-env"
+
+    def test_gemini_api_key_empty_file_fails_closed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        empty_file = tmp_path / "gemini_empty"
+        empty_file.write_text("")
+        monkeypatch.setenv("GEMINI_API_KEY_FILE", str(empty_file))
+        monkeypatch.setenv("GEMINI_API_KEY", "chave-gemini-env")
+
+        with pytest.raises(ImproperlyConfigured) as excinfo:
+            _import_base()
+
+        assert "GEMINI_API_KEY" in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ("env_overrides",),
+        [
+            ({"LLM_PROVIDER": "anthropic"},),
+            ({"LLM_PROVIDER": ""},),
+            ({"GEMINI_THINKING_LEVEL": "xhigh"},),
+            ({"GEMINI_THINKING_LEVEL": "auto"},),
+            ({"GEMINI_STANDARD_TIMEOUT_SECONDS": "0"},),
+            ({"GEMINI_STANDARD_TIMEOUT_SECONDS": "-5"},),
+        ],
+    )
+    def test_prod_rejects_invalid_llm_provider_settings(
+        self, monkeypatch: pytest.MonkeyPatch, env_overrides: dict[str, str]
+    ) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        _set_minimal_prod_env(monkeypatch)
+        monkeypatch.setenv("DJANGO_SECRET_KEY", PROD_SECRET_KEY)
+        for var in ("LLM_PROVIDER", "GEMINI_THINKING_LEVEL", "GEMINI_STANDARD_TIMEOUT_SECONDS"):
+            monkeypatch.delenv(var, raising=False)
+        for k, v in env_overrides.items():
+            monkeypatch.setenv(k, v)
+
+        _import_base()
+        with pytest.raises(ImproperlyConfigured):
+            _import_prod()
+
+    @pytest.mark.parametrize(
+        ("provider", "thinking_level"),
+        [
+            ("openrouter", ""),
+            ("gemini", ""),
+            ("gemini", "minimal"),
+            ("gemini", "low"),
+            ("gemini", "medium"),
+            ("gemini", "high"),
+        ],
+    )
+    def test_prod_accepts_valid_llm_provider_and_thinking_levels(
+        self, monkeypatch: pytest.MonkeyPatch, provider: str, thinking_level: str
+    ) -> None:
+        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+        _set_minimal_prod_env(monkeypatch)
+        monkeypatch.setenv("DJANGO_SECRET_KEY", PROD_SECRET_KEY)
+        monkeypatch.setenv("LLM_PROVIDER", provider)
+        monkeypatch.setenv("GEMINI_THINKING_LEVEL", thinking_level)
+        monkeypatch.setenv("GEMINI_STANDARD_TIMEOUT_SECONDS", "120")
+
+        _import_base()
+        prod = _import_prod()
+        assert prod.LLM_PROVIDER == provider
+        assert prod.GEMINI_THINKING_LEVEL == thinking_level
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="docker compose indisponível")
+def test_compose_gemini_secret_and_envs_scoped_to_llm_and_attachments(tmp_path: Path) -> None:
+    """R5: ``gemini_api_key`` e envs Gemini só existem em worker-llm e worker-attachments."""
+    env = _compose_env(_create_secret_dummies(tmp_path))
+    env.update(
+        {
+            "LLM_PROVIDER": "gemini",
+            "GEMINI_MODEL": "gemini-2.5-flash",
+            "GEMINI_THINKING_LEVEL": "low",
+            "GEMINI_STANDARD_TIMEOUT_SECONDS": "90",
+        }
+    )
+
+    blocks = _render_service_blocks(env)
+
+    for worker in ("worker-llm", "worker-attachments"):
+        block = blocks[worker]
+        assert _env_value(block, "LLM_PROVIDER") == "gemini"
+        assert _env_value(block, "GEMINI_API_KEY_FILE") == "/run/secrets/gemini_api_key"
+        assert _env_value(block, "GEMINI_MODEL") == "gemini-2.5-flash"
+        assert _env_value(block, "GEMINI_THINKING_LEVEL") == "low"
+        assert _env_value(block, "GEMINI_STANDARD_TIMEOUT_SECONDS") == "90"
+        assert _env_value(block, "GEMINI_API_KEY") is None
+        assert _env_value(block, "GOOGLE_API_KEY") is None
+        assert "/run/secrets/gemini_api_key" in "\n".join(block)
+
+    for isolated in ("web", "worker-pdf", "worker-anonymization", "migrate"):
+        block = blocks[isolated]
+        assert _gemini_env_names(block) == [], isolated
+        assert "/run/secrets/gemini_api_key" not in "\n".join(block), isolated
+
+
+def test_compose_and_env_example_document_gemini_egress() -> None:
+    """R5: compose e .env.example documentam egress HTTPS para generativelanguage.googleapis.com."""
+    compose = _deploy_artifact(COMPOSE_FILE)
+    env_example = _deploy_artifact(".env.example")
+    assert "generativelanguage.googleapis.com" in compose
+    assert "hospital_egress_hmd" in compose
+    assert "generativelanguage.googleapis.com" in env_example
+    assert "GEMINI_API_KEY_FILE" in env_example
+    assert "GEMINI_THINKING_LEVEL" in env_example
+    assert "GEMINI_STANDARD_TIMEOUT_SECONDS" in env_example

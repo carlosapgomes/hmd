@@ -380,6 +380,10 @@ ANONYMIZATION_BENCHMARK_MAX_RSS_MB = (
 # sem arquivo (dev) a env plana vale e, sem nenhuma fonte, a setting fica "".
 # Os modelos por estágio (``LLM1_MODEL``/``LLM2_MODEL``) e
 # ``LLM_TIMEOUT_SECONDS`` são passados adiante do host (default vazio/120).
+# Cliente LLM (change llm-pipeline-per-type, slice 001; google-genai-provider,
+# slice 001): ``LLM_PROVIDER`` seleciona ``openrouter`` (default) ou
+# ``gemini`` (SDK oficial ``google-genai`` em modo standard).
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "openrouter").strip().lower()
 OPENROUTER_API_KEY = secret_from_env(
     os.environ,
     secret_file_key="OPENROUTER_API_KEY_FILE",
@@ -387,6 +391,21 @@ OPENROUTER_API_KEY = secret_from_env(
     setting_name="OPENROUTER_API_KEY",
 )
 OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+# Credencial Gemini por ARQUIVO (precedência: GEMINI_API_KEY_FILE >
+# GEMINI_API_KEY > GOOGLE_API_KEY). Arquivo ilegível/vazio falha fechado.
+GEMINI_API_KEY = (
+    secret_from_env(
+        os.environ,
+        secret_file_key="GEMINI_API_KEY_FILE",
+        env_key="GEMINI_API_KEY",
+        setting_name="GEMINI_API_KEY",
+    )
+    or os.environ.get("GOOGLE_API_KEY")
+    or ""
+)
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")
+GEMINI_THINKING_LEVEL = os.environ.get("GEMINI_THINKING_LEVEL", "").strip().lower()
+GEMINI_STANDARD_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_STANDARD_TIMEOUT_SECONDS", "120"))
 LLM1_MODEL = os.environ.get("LLM1_MODEL", "")
 LLM2_MODEL = os.environ.get("LLM2_MODEL", "")
 LLM_TIMEOUT_SECONDS = int(os.environ.get("LLM_TIMEOUT_SECONDS", "120"))
@@ -400,7 +419,7 @@ VISION_MODEL = os.environ.get("VISION_MODEL", "")
 # change 02): dotted-path resolvido em tempo de chamada por
 # ``apps.pipeline.llm``. Testes sobrescrevem com fakes via
 # ``override_settings`` — nenhuma chamada de rede na suíte.
-LLM_CLIENT_FACTORY = "apps.pipeline.llm.create_openrouter_client"
+LLM_CLIENT_FACTORY = "apps.pipeline.llm.create_default_llm_client"
 
 # Prior-case (change llm-pipeline-per-type, slice 005, design D7): janelas do
 # lookup de casos prévios em dias — match primário por número de ocorrência

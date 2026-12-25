@@ -23,10 +23,14 @@ from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
+import httpx
+import httpx2
 import openai
 import pytest
 from django.core.management import CommandError, call_command
 from django.test import override_settings
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 
 import apps.pipeline.llm as llm_module
 from apps.pipeline.llm import LlmClient, LlmError
@@ -121,13 +125,22 @@ def _sdk_error(exc_type: Any, status_code: int) -> Exception:
 
 
 class TestLlmError:
-    """R2: exceção tipada com ``kind``."""
+    """R2: exceção tipada com ``kind``, ``transient`` e ``status_code``."""
 
     def test_exposes_kind_and_message(self) -> None:
         error = LlmError("timeout", "Tempo limite excedido.")
 
         assert error.kind == "timeout"
+        assert error.transient is False
+        assert error.status_code is None
         assert "Tempo limite" in str(error)
+
+    def test_exposes_transient_and_status_code(self) -> None:
+        error = LlmError("rate_limit", "429", transient=True, status_code=429)
+
+        assert error.kind == "rate_limit"
+        assert error.transient is True
+        assert error.status_code == 429
 
 
 class TestOpenRouterClientConfig:
@@ -136,7 +149,7 @@ class TestOpenRouterClientConfig:
     def test_default_factory_points_to_real_client(self) -> None:
         from django.conf import settings
 
-        assert settings.LLM_CLIENT_FACTORY == "apps.pipeline.llm.create_openrouter_client"
+        assert settings.LLM_CLIENT_FACTORY == "apps.pipeline.llm.create_default_llm_client"
 
     def test_construction_reads_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_openai(monkeypatch)
@@ -231,36 +244,42 @@ class TestErrorKindsMapping:
     """R2/R3: cada kind mapeado pelo erro REAL da SDK levantado pela SDK fake."""
 
     @pytest.mark.parametrize(
-        ("exc_factory", "expected_kind"),
+        ("exc_factory", "expected_kind", "expected_transient"),
         [
             pytest.param(
                 lambda: _sdk_error(openai.AuthenticationError, 401),
                 "auth",
+                False,
                 id="authentication_error_401",
             ),
             pytest.param(
                 lambda: _sdk_error(openai.PermissionDeniedError, 403),
                 "auth",
+                False,
                 id="permission_denied_403",
             ),
             pytest.param(
                 lambda: _sdk_error(openai.RateLimitError, 429),
                 "rate_limit",
+                True,
                 id="rate_limit_429",
             ),
             pytest.param(
                 lambda: _sdk_error(openai.APITimeoutError, 0),
                 "timeout",
+                True,
                 id="api_timeout_error",
             ),
             pytest.param(
                 lambda: _sdk_error(openai.APIConnectionError, 0),
                 "network",
+                True,
                 id="api_connection_error",
             ),
             pytest.param(
                 lambda: _sdk_error(openai.APIStatusError, 500),
                 "other",
+                False,
                 id="api_status_error_500",
             ),
         ],
@@ -270,6 +289,7 @@ class TestErrorKindsMapping:
         monkeypatch: pytest.MonkeyPatch,
         exc_factory: Any,
         expected_kind: str,
+        expected_transient: bool,
     ) -> None:
         FakeOpenAI.script = [exc_factory()]
         _patch_openai(monkeypatch)
@@ -280,6 +300,7 @@ class TestErrorKindsMapping:
             client.complete("modelo-teste", MINIMAL_MESSAGES)
 
         assert excinfo.value.kind == expected_kind
+        assert excinfo.value.transient is expected_transient
 
 
 class FakeLlmClient(LlmClient):
@@ -397,3 +418,384 @@ class TestLlmCheck:
         self._call(fake, out, models_arg="l2")
 
         assert [call[0] for call in fake.calls] == ["modelo-2"]
+
+
+class FakeGenAIClientSDK:
+    """Substituto offline de ``google.genai.Client``."""
+
+    instances: ClassVar[list[FakeGenAIClientSDK]] = []
+    script: ClassVar[list[Any]] = []
+
+    def __init__(self, *, api_key: str, http_options: dict[str, Any] | None = None) -> None:
+        self.api_key = api_key
+        self.http_options = http_options
+        self.calls: list[dict[str, Any]] = []
+        FakeGenAIClientSDK.instances.append(self)
+        self.models = SimpleNamespace(generate_content=self._generate_content)
+
+    def _generate_content(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        outcome = FakeGenAIClientSDK.script.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+@pytest.fixture(autouse=True)
+def _clean_fake_genai_state() -> None:
+    FakeGenAIClientSDK.instances = []
+    FakeGenAIClientSDK.script = []
+
+
+def _patch_genai(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llm_module.genai, "Client", FakeGenAIClientSDK)
+
+
+class TestResolveStageModelAndDefaultFactory:
+    """R3: resolução por estágio e dispatch da factory default."""
+
+    def test_resolve_stage_model_openrouter_does_not_fallback_to_gemini(self) -> None:
+        with override_settings(
+            LLM_PROVIDER="openrouter",
+            LLM1_MODEL="modelo-1",
+            LLM2_MODEL="",
+            GEMINI_MODEL="gemini-2.5-flash",
+        ):
+            assert llm_module.resolve_stage_model("llm1") == "modelo-1"
+            assert llm_module.resolve_stage_model("llm2") == ""
+
+    def test_resolve_stage_model_gemini_prefers_stage_then_falls_back(self) -> None:
+        with override_settings(
+            LLM_PROVIDER="gemini",
+            LLM1_MODEL="gemini-custom-1",
+            LLM2_MODEL="",
+            GEMINI_MODEL="gemini-2.5-flash",
+        ):
+            assert llm_module.resolve_stage_model("llm1") == "gemini-custom-1"
+            assert llm_module.resolve_stage_model("llm2") == "gemini-2.5-flash"
+
+    def test_resolve_stage_model_invalid_stage_raises(self) -> None:
+        with pytest.raises(ValueError):
+            llm_module.resolve_stage_model("llm3")  # type: ignore[arg-type]
+
+    def test_create_default_llm_client_dispatches_by_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_openai(monkeypatch)
+        _patch_genai(monkeypatch)
+
+        with override_settings(LLM_PROVIDER="openrouter", OPENROUTER_API_KEY="or-key"):
+            openrouter_client = llm_module.create_default_llm_client()
+        with override_settings(LLM_PROVIDER="gemini", GEMINI_API_KEY="gem-key"):
+            gemini_client = llm_module.create_default_llm_client()
+
+        assert isinstance(openrouter_client, llm_module.OpenRouterClient)
+        assert isinstance(gemini_client, llm_module.GoogleGenAIClient)
+
+        with override_settings(LLM_PROVIDER="gemini", OPENROUTER_API_KEY="or-key"):
+            assert isinstance(llm_module.create_openrouter_client(), llm_module.OpenRouterClient)
+
+    def test_create_default_llm_client_invalid_provider_fails_closed(self) -> None:
+        with override_settings(LLM_PROVIDER="invalido"):
+            with pytest.raises(LlmError) as excinfo:
+                llm_module.create_default_llm_client()
+
+        assert excinfo.value.kind == "config"
+
+
+class TestGoogleGenAIClient:
+    """R4: cliente google-genai em modo standard, config, structured output e erros."""
+
+    def test_missing_api_key_fails_closed(self) -> None:
+        with override_settings(GEMINI_API_KEY=""):
+            with pytest.raises(LlmError) as excinfo:
+                llm_module.GoogleGenAIClient()
+
+        assert excinfo.value.kind == "auth"
+        assert excinfo.value.transient is False
+        assert FakeGenAIClientSDK.instances == []
+
+    def test_instantiates_sdk_with_timeout_in_milliseconds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_genai(monkeypatch)
+        with override_settings(GEMINI_API_KEY="gem-key", GEMINI_STANDARD_TIMEOUT_SECONDS=45):
+            llm_module.GoogleGenAIClient()
+
+        assert FakeGenAIClientSDK.instances[0].api_key == "gem-key"
+        assert FakeGenAIClientSDK.instances[0].http_options == {"timeout": 45000}
+
+    def test_instantiates_sdk_without_http_options_when_timeout_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_genai(monkeypatch)
+        with override_settings(GEMINI_API_KEY="gem-key", GEMINI_STANDARD_TIMEOUT_SECONDS=120):
+            llm_module.GoogleGenAIClient(timeout_seconds=None)
+
+        assert FakeGenAIClientSDK.instances[0].http_options is None
+
+    def test_complete_separates_system_instruction_and_maps_contents(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_genai(monkeypatch)
+        FakeGenAIClientSDK.script = [SimpleNamespace(text="resposta-gemini")]
+        with override_settings(GEMINI_API_KEY="gem-key", GEMINI_THINKING_LEVEL=""):
+            client = llm_module.GoogleGenAIClient()
+
+        result = client.complete(
+            "gemini-2.5-flash",
+            [
+                {"role": "system", "content": "Instrução de sistema"},
+                {"role": "user", "content": "Texto clínico"},
+                {"role": "assistant", "content": "Resposta prévia"},
+            ],
+        )
+
+        assert result == "resposta-gemini"
+        call = FakeGenAIClientSDK.instances[0].calls[0]
+        assert call["model"] == "gemini-2.5-flash"
+        assert [c.role for c in call["contents"]] == ["user", "model"]
+        assert call["contents"][0].parts[0].text == "Texto clínico"
+        assert call["contents"][1].parts[0].text == "Resposta prévia"
+        config = call["config"]
+        assert config.system_instruction == "Instrução de sistema"
+        assert config.thinking_config is None
+
+    def test_complete_sends_response_json_schema_without_response_schema(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_genai(monkeypatch)
+        FakeGenAIClientSDK.script = [SimpleNamespace(text='{"ok": true}')]
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+        with override_settings(GEMINI_API_KEY="gem-key", GEMINI_THINKING_LEVEL=""):
+            client = llm_module.GoogleGenAIClient()
+
+        client.complete(
+            "gemini-2.5-flash",
+            MINIMAL_MESSAGES,
+            json_schema={"name": "llm1_response", "schema": schema},
+        )
+
+        config = FakeGenAIClientSDK.instances[0].calls[0]["config"]
+        assert config.response_mime_type == "application/json"
+        assert config.response_json_schema == schema
+        assert config.response_schema is None
+
+    def test_complete_omits_thinking_config_when_empty_and_sets_when_configured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_genai(monkeypatch)
+        FakeGenAIClientSDK.script = [
+            SimpleNamespace(text="sem-thinking"),
+            SimpleNamespace(text="com-thinking"),
+        ]
+        with override_settings(GEMINI_API_KEY="gem-key", GEMINI_THINKING_LEVEL=""):
+            client_no_thinking = llm_module.GoogleGenAIClient()
+        with override_settings(GEMINI_API_KEY="gem-key", GEMINI_THINKING_LEVEL="high"):
+            client_with_thinking = llm_module.GoogleGenAIClient()
+
+        client_no_thinking.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+        client_with_thinking.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+
+        call_without = FakeGenAIClientSDK.instances[0].calls[0]["config"]
+        assert call_without is None or call_without.thinking_config is None
+
+        call_with = FakeGenAIClientSDK.instances[1].calls[0]["config"]
+        assert call_with.thinking_config == genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.HIGH
+        )
+
+    def test_with_overrides_returns_new_standard_instance_preserving_credential_and_thinking(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_genai(monkeypatch)
+        FakeGenAIClientSDK.script = [SimpleNamespace(text="ok")]
+        with override_settings(
+            GEMINI_API_KEY="gem-key",
+            GEMINI_THINKING_LEVEL="low",
+            GEMINI_STANDARD_TIMEOUT_SECONDS=120,
+        ):
+            base_client = llm_module.GoogleGenAIClient()
+
+        overridden = base_client.with_overrides(service_tier="standard", timeout_seconds=30)
+        assert overridden is not base_client
+        assert FakeGenAIClientSDK.instances[1].api_key == "gem-key"
+        assert FakeGenAIClientSDK.instances[1].http_options == {"timeout": 30000}
+
+        overridden.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+        config = FakeGenAIClientSDK.instances[1].calls[0]["config"]
+        assert config.thinking_config == genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.LOW
+        )
+        assert config.service_tier is None
+
+        with pytest.raises(ValueError):
+            base_client.with_overrides(service_tier="flex")
+
+    @pytest.mark.parametrize("empty_text", [None, "", "   \n\t "])
+    def test_empty_response_raises_invalid_response(
+        self, monkeypatch: pytest.MonkeyPatch, empty_text: str | None
+    ) -> None:
+        _patch_genai(monkeypatch)
+        FakeGenAIClientSDK.script = [SimpleNamespace(text=empty_text)]
+        with override_settings(GEMINI_API_KEY="gem-key"):
+            client = llm_module.GoogleGenAIClient()
+
+        with pytest.raises(LlmError) as excinfo:
+            client.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+
+        assert excinfo.value.kind == "invalid_response"
+        assert excinfo.value.transient is False
+
+    @pytest.mark.parametrize(
+        ("exc_factory", "expected_kind", "expected_transient", "expected_status"),
+        [
+            pytest.param(
+                lambda: genai_errors.APIError(401, {"error": {"message": "bad key"}}),
+                "auth",
+                False,
+                401,
+                id="api_401",
+            ),
+            pytest.param(
+                lambda: genai_errors.APIError(403, {"error": {"message": "forbidden"}}),
+                "auth",
+                False,
+                403,
+                id="api_403",
+            ),
+            pytest.param(
+                lambda: genai_errors.APIError(429, {"error": {"message": "quota"}}),
+                "rate_limit",
+                True,
+                429,
+                id="api_429",
+            ),
+            pytest.param(
+                lambda: genai_errors.APIError(500, {"error": {"message": "internal"}}),
+                "other",
+                True,
+                500,
+                id="api_500",
+            ),
+            pytest.param(
+                lambda: genai_errors.APIError(502, {"error": {"message": "bad gateway"}}),
+                "other",
+                True,
+                502,
+                id="api_502",
+            ),
+            pytest.param(
+                lambda: genai_errors.APIError(503, {"error": {"message": "unavailable"}}),
+                "other",
+                True,
+                503,
+                id="api_503",
+            ),
+            pytest.param(
+                lambda: genai_errors.APIError(504, {"error": {"message": "gateway timeout"}}),
+                "other",
+                True,
+                504,
+                id="api_504",
+            ),
+            pytest.param(
+                lambda: genai_errors.APIError(400, {"error": {"message": "secret-payload"}}),
+                "other",
+                False,
+                400,
+                id="api_400",
+            ),
+            pytest.param(
+                lambda: TimeoutError("socket timeout"),
+                "timeout",
+                True,
+                None,
+                id="builtin_timeout",
+            ),
+            pytest.param(
+                lambda: httpx.ReadTimeout("read timeout"),
+                "timeout",
+                True,
+                None,
+                id="httpx_timeout",
+            ),
+            pytest.param(
+                lambda: httpx2.ReadTimeout("read timeout"),
+                "timeout",
+                True,
+                None,
+                id="httpx2_timeout",
+            ),
+            pytest.param(
+                lambda: httpx.ConnectError("connection failed"),
+                "network",
+                True,
+                None,
+                id="httpx_transport",
+            ),
+            pytest.param(
+                lambda: httpx2.ConnectError("connection failed"),
+                "network",
+                True,
+                None,
+                id="httpx2_transport",
+            ),
+        ],
+    )
+    def test_maps_google_genai_errors(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        exc_factory: Any,
+        expected_kind: str,
+        expected_transient: bool,
+        expected_status: int | None,
+    ) -> None:
+        _patch_genai(monkeypatch)
+        FakeGenAIClientSDK.script = [exc_factory()]
+        with override_settings(GEMINI_API_KEY="gem-key-super-secreta"):
+            client = llm_module.GoogleGenAIClient()
+
+        with pytest.raises(LlmError) as excinfo:
+            client.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+
+        err = excinfo.value
+        assert err.kind == expected_kind
+        assert err.transient is expected_transient
+        assert err.status_code == expected_status
+        assert "gem-key-super-secreta" not in str(err)
+        assert "secret-payload" not in str(err)
+
+    def test_catches_and_maps_default_http_backend_timeout_and_transport_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib
+
+        from google.genai import _api_client as genai_api_client
+
+        backend_name = genai_api_client._DEFAULT_HTTP_CLIENT_BACKEND
+        backend_module = importlib.import_module(backend_name)
+        read_timeout = backend_module.ReadTimeout("backend timeout")
+        connect_error = backend_module.ConnectError("backend connect error")
+
+        _patch_genai(monkeypatch)
+        FakeGenAIClientSDK.script = [read_timeout, connect_error]
+        with override_settings(GEMINI_API_KEY="gem-key"):
+            client = llm_module.GoogleGenAIClient()
+
+        with pytest.raises(LlmError) as timeout_exc:
+            client.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+        assert timeout_exc.value.kind == "timeout"
+        assert timeout_exc.value.transient is True
+
+        with pytest.raises(LlmError) as network_exc:
+            client.complete("gemini-2.5-flash", MINIMAL_MESSAGES)
+        assert network_exc.value.kind == "network"
+        assert network_exc.value.transient is True
+
+        mapped_timeout = llm_module.map_google_genai_error(read_timeout)
+        mapped_network = llm_module.map_google_genai_error(connect_error)
+        assert mapped_timeout.kind == "timeout"
+        assert mapped_timeout.transient is True
+        assert mapped_network.kind == "network"
+        assert mapped_network.transient is True

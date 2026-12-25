@@ -37,6 +37,7 @@ dependencies = [
     # erros mapeado por tipo no cliente (apps/pipeline/llm.py) — versão
     # resolvida pelo uv e pinada exata.
     "openai==3.8.0",
+    "google-genai==3.12.0",
 ]
 
 [dependency-groups]
@@ -225,6 +226,22 @@ source_modules = [
     "apps.dashboard",
 ]
 forbidden_modules = ["openai"]
+
+[[tool.importlinter.contracts]]
+name = "Google GenAI SDK stays encapsulated inside pipeline and attachments"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "apps.accounts",
+    "apps.cases",
+    "apps.intake",
+    "apps.anonymization",
+    "apps.llm",
+    "apps.doctor",
+    "apps.scheduler",
+    "apps.dashboard",
+]
+forbidden_modules = ["google"]
 
 [tool.uv.sources]
 # Modelo spaCy pt-BR travado por URL do release (design D1/R1): baixado no

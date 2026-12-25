@@ -1,26 +1,18 @@
-"""Cliente OpenRouter (change llm-pipeline-per-type, slice 001, design D1).
+"""Clientes LLM (OpenRouter e Google GenAI) com erros tipados.
 
-``OpenRouterClient`` é um cliente OpenAI-compatível (SDK ``openai`` pinada)
-apontando para ``OPENROUTER_BASE_URL`` (default ``https://openrouter.ai/api/v1``)
-com ``OPENROUTER_API_KEY`` e ``timeout=LLM_TIMEOUT_SECONDS`` (default 120). O
-método ``complete(model, messages, *, json_schema=None)`` devolve o conteúdo da
-resposta; com ``json_schema`` (envelope ``{"name": ..., "schema": ...}``) o
-envolve no formato strict do endpoint:
+``OpenRouterClient`` é o cliente OpenAI-compatível (SDK ``openai``) apontando
+para ``OPENROUTER_BASE_URL`` com ``OPENROUTER_API_KEY``. ``GoogleGenAIClient``
+usa o SDK oficial ``google-genai`` em modo ``standard`` com ``GEMINI_API_KEY``,
+``GEMINI_STANDARD_TIMEOUT_SECONDS`` (em ms) e ``GEMINI_THINKING_LEVEL``
+opcional.
 
-    {"type": "json_schema", "json_schema": {"name", "schema", "strict": true}}
-
-(padrão ats-web). Erros da SDK são mapeados para ``LlmError(kind)`` com kind
-estável — 401/403 → ``auth``; 429 → ``rate_limit``; ``APITimeoutError`` →
-``timeout``; ``APIConnectionError`` → ``network``; resposta sem conteúdo →
-``invalid_response``; demais → ``other``.
-
-Injetabilidade (padrão ``KERBEROS_CLIENT_FACTORY`` do change 02): a factory
-default ``LLM_CLIENT_FACTORY`` aponta ``create_openrouter_client``; a suíte
-injeta fakes via ``override_settings`` e **nunca** toca a rede. O cliente é
-seguro para reuso entre chamadas no mesmo processo (uma instância da SDK por
-``OpenRouterClient``); cada chamada a ``get_llm_client()`` cria um cliente
-novo. Sem chave configurada o cliente falha fechado com ``LlmError("auth")``.
-A mensagem de erro é interna e genérica — nunca conteúdo de payload/PII.
+Ambos implementam o protocolo ``LlmClient`` (``complete(model, messages, *,
+json_schema=None)``) e levantam ``LlmError`` tipado com ``kind``,
+``transient`` e ``status_code`` opcional, sem expor payload, chave de API ou
+PHI. A factory default ``LLM_CLIENT_FACTORY`` aponta para
+``create_default_llm_client`` (despacha por ``LLM_PROVIDER``);
+``create_openrouter_client`` e ``override_settings(LLM_CLIENT_FACTORY=...)``
+seguem preservados.
 """
 
 from __future__ import annotations
@@ -28,9 +20,14 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 
+import httpx
+import httpx2
 import openai
 from django.conf import settings
 from django.utils.module_loading import import_string
+from google import genai as genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from openai import OpenAI
 
 # Kinds estáveis de erro do cliente LLM (R2/D1) — semântica do slice; a
@@ -47,19 +44,38 @@ LlmErrorKind = Literal[
     "config",
 ]
 
+_GEMINI_TRANSIENT_SERVER_CODES = frozenset({500, 502, 503, 504})
+
+
+class _UnsetType:
+    """Sentinela tipada para distinguir argumento omitido de ``None``."""
+
+
+_UNSET = _UnsetType()
+
 
 class LlmError(Exception):
-    """Erro tipado do pipeline LLM com ``kind`` estável (R2).
+    """Erro tipado do pipeline LLM com ``kind``, ``transient`` e ``status_code``.
 
     ``message`` é interna e genérica: descreve a classe do problema para
     diagnóstico/reporte — nunca conteúdo de resposta, payload ou PII.
     """
 
     kind: LlmErrorKind
+    transient: bool
+    status_code: int | None
 
-    def __init__(self, kind: LlmErrorKind, message: str) -> None:
+    def __init__(
+        self,
+        kind: LlmErrorKind,
+        message: str,
+        transient: bool = False,
+        status_code: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
+        self.transient = transient
+        self.status_code = status_code
 
 
 class LlmPipelineError(Exception):
@@ -99,6 +115,74 @@ class LlmClient(Protocol):
     ) -> str:
         """Devolve o texto da resposta do modelo; levanta ``LlmError`` tipado."""
         ...
+
+
+def _validate_json_schema_envelope(json_schema: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Valida envelope ``{"name": ..., "schema": ...}`` e devolve seus campos."""
+    name = json_schema.get("name")
+    schema = json_schema.get("schema")
+    if not isinstance(name, str) or not name.strip() or not isinstance(schema, dict) or not schema:
+        raise ValueError(
+            "json_schema precisa de 'name' (str não vazio) e 'schema' (dict não vazio)."
+        )
+    return name, schema
+
+
+def map_google_genai_error(exc: BaseException) -> LlmError:
+    """Mapeia erros da SDK ``google-genai``/transporte para ``LlmError`` tipado.
+
+    Compartilhado entre ``GoogleGenAIClient`` e ``apps/attachments/vision.py``.
+    Mensagens são genéricas — nunca expõem payload, chave de API ou PHI.
+    """
+    if isinstance(exc, genai_errors.APIError):
+        raw_code = getattr(exc, "code", None)
+        status_code = raw_code if isinstance(raw_code, int) and raw_code > 0 else None
+        if status_code in (401, 403):
+            return LlmError(
+                "auth",
+                "Falha de autenticação no Gemini (401/403) — confira a GEMINI_API_KEY.",
+                transient=False,
+                status_code=status_code,
+            )
+        if status_code == 429:
+            return LlmError(
+                "rate_limit",
+                "Limite de requisições do Gemini atingido (429).",
+                transient=True,
+                status_code=429,
+            )
+        if status_code in _GEMINI_TRANSIENT_SERVER_CODES or (
+            status_code is not None and 500 <= status_code < 600
+        ):
+            return LlmError(
+                "other",
+                f"Erro temporário do servidor Gemini (status={status_code}).",
+                transient=True,
+                status_code=status_code,
+            )
+        return LlmError(
+            "other",
+            f"Erro da API Gemini (status={status_code}).",
+            transient=False,
+            status_code=status_code,
+        )
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx2.TimeoutException)):
+        return LlmError(
+            "timeout",
+            "Tempo limite da chamada ao Gemini excedido.",
+            transient=True,
+        )
+    if isinstance(exc, (httpx.TransportError, httpx2.TransportError)):
+        return LlmError(
+            "network",
+            "Falha de conexão com o Gemini.",
+            transient=True,
+        )
+    return LlmError(
+        "other",
+        f"Erro inesperado da SDK google-genai ({type(exc).__name__}).",
+        transient=False,
+    )
 
 
 class OpenRouterClient:
@@ -145,16 +229,19 @@ class OpenRouterClient:
             raise LlmError(
                 "rate_limit",
                 "Limite de requisições da OpenRouter atingido (429).",
+                transient=True,
             ) from exc
         except openai.APITimeoutError as exc:
             raise LlmError(
                 "timeout",
                 "Tempo limite da chamada à OpenRouter excedido.",
+                transient=True,
             ) from exc
         except openai.APIConnectionError as exc:
             raise LlmError(
                 "network",
                 "Falha de conexão com a OpenRouter.",
+                transient=True,
             ) from exc
         except openai.APIError as exc:
             raise LlmError(
@@ -176,23 +263,8 @@ class OpenRouterClient:
 
     @staticmethod
     def _build_response_format(json_schema: dict[str, Any]) -> dict[str, Any]:
-        """Envolve o envelope strict do endpoint (padrão ats-web, R3).
-
-        ``json_schema`` carrega ``name`` (nome do schema) e ``schema`` (JSON
-        Schema já normalizado para o modo strict). O envelope enviado à SDK é
-        ``{"type": "json_schema", "json_schema": {name, schema, strict}}``.
-        """
-        name = json_schema.get("name")
-        schema = json_schema.get("schema")
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-            or not isinstance(schema, dict)
-            or not schema
-        ):
-            raise ValueError(
-                "json_schema precisa de 'name' (str não vazio) e 'schema' (dict não vazio)."
-            )
+        """Envolve o envelope strict do endpoint (padrão ats-web, R3)."""
+        name, schema = _validate_json_schema_envelope(json_schema)
         return {
             "type": "json_schema",
             "json_schema": {
@@ -203,27 +275,188 @@ class OpenRouterClient:
         }
 
 
+class GoogleGenAIClient:
+    """Cliente oficial ``google-genai`` em modo ``standard`` (R4)."""
+
+    service_tier: Literal["standard"]
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        timeout_seconds: int | None | _UnsetType = _UNSET,
+        thinking_level: str | None = None,
+        service_tier: str | None = None,
+    ) -> None:
+        resolved_api_key = settings.GEMINI_API_KEY if api_key is None else api_key
+        if not resolved_api_key:
+            raise LlmError(
+                "auth",
+                "GEMINI_API_KEY não configurada (ambiente) — configure a "
+                "chave do Gemini antes de usar o cliente.",
+            )
+
+        if service_tier is not None and service_tier != "standard":
+            raise ValueError(
+                f"service_tier={service_tier!r} não suportado na Fase 1 (apenas 'standard')."
+            )
+
+        if isinstance(timeout_seconds, _UnsetType):
+            resolved_timeout: int | None = getattr(
+                settings, "GEMINI_STANDARD_TIMEOUT_SECONDS", None
+            )
+        else:
+            resolved_timeout = timeout_seconds
+
+        raw_thinking = (
+            getattr(settings, "GEMINI_THINKING_LEVEL", "")
+            if thinking_level is None
+            else thinking_level
+        )
+        self._api_key = resolved_api_key
+        self._timeout_seconds = resolved_timeout
+        self._thinking_level = str(raw_thinking or "").strip().lower()
+        self.service_tier = "standard"
+
+        client_kwargs: dict[str, Any] = {"api_key": resolved_api_key}
+        if resolved_timeout is not None:
+            client_kwargs["http_options"] = {"timeout": resolved_timeout * 1000}
+        self._sdk = genai.Client(**client_kwargs)
+
+    def with_overrides(
+        self,
+        *,
+        service_tier: str | None = None,
+        timeout_seconds: int | None = None,
+    ) -> GoogleGenAIClient:
+        """Retorna nova instância preservando credencial e ``thinking_level``."""
+        if service_tier is not None and service_tier != "standard":
+            raise ValueError(
+                f"service_tier={service_tier!r} não suportado na Fase 1 (apenas 'standard')."
+            )
+        resolved_timeout = self._timeout_seconds if timeout_seconds is None else timeout_seconds
+        return GoogleGenAIClient(
+            api_key=self._api_key,
+            timeout_seconds=resolved_timeout,
+            thinking_level=self._thinking_level,
+            service_tier="standard",
+        )
+
+    def complete(
+        self,
+        model: str,
+        messages: Sequence[dict[str, str]],
+        *,
+        json_schema: dict[str, Any] | None = None,
+    ) -> str:
+        schema: dict[str, Any] | None = None
+        if json_schema is not None:
+            _, schema = _validate_json_schema_envelope(json_schema)
+
+        system_parts: list[str] = []
+        contents: list[genai_types.Content] = []
+        for message in messages:
+            role = message.get("role", "user")
+            text = message.get("content", "")
+            if role == "system":
+                if text:
+                    system_parts.append(text)
+                continue
+            gemini_role = "model" if role == "assistant" else role
+            contents.append(
+                genai_types.Content(
+                    role=gemini_role,
+                    parts=[genai_types.Part.from_text(text=text)],
+                )
+            )
+
+        config_kwargs: dict[str, Any] = {}
+        if system_parts:
+            config_kwargs["system_instruction"] = "\n\n".join(system_parts)
+        if schema is not None:
+            config_kwargs["response_mime_type"] = "application/json"
+            config_kwargs["response_json_schema"] = schema
+        if self._thinking_level:
+            config_kwargs["thinking_config"] = genai_types.ThinkingConfig(
+                thinking_level=genai_types.ThinkingLevel(self._thinking_level.upper())
+            )
+
+        config = genai_types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
+
+        try:
+            response: Any = self._sdk.models.generate_content(
+                model=model,
+                contents=cast(Any, contents),
+                config=config,
+            )
+        except (
+            genai_errors.APIError,
+            TimeoutError,
+            httpx.HTTPError,
+            httpx2.HTTPError,
+        ) as exc:
+            raise map_google_genai_error(exc) from exc
+
+        content: Any
+        try:
+            content = response.text
+        except (AttributeError, ValueError, TypeError):
+            content = None
+        if not isinstance(content, str) or not content.strip():
+            raise LlmError(
+                "invalid_response",
+                "Resposta do modelo vazia ou sem conteúdo (texto ausente).",
+                transient=False,
+            )
+        return content
+
+
+def resolve_stage_model(stage: Literal["llm1", "llm2"]) -> str:
+    """Resolve ``LLM1_MODEL``/``LLM2_MODEL`` com fallback a ``GEMINI_MODEL``.
+
+    O fallback ocorre exclusivamente quando ``LLM_PROVIDER == "gemini"``.
+    """
+    if stage == "llm1":
+        setting_name = "LLM1_MODEL"
+    elif stage == "llm2":
+        setting_name = "LLM2_MODEL"
+    else:
+        raise ValueError(f"Estágio LLM desconhecido: {stage!r}.")
+
+    model = str(getattr(settings, setting_name, "") or "").strip()
+    if model:
+        return model
+
+    provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
+    if provider == "gemini":
+        return str(getattr(settings, "GEMINI_MODEL", "") or "").strip()
+    return ""
+
+
 # Factory injetável: recebe zero argumentos e devolve um cliente pronto.
 ClientFactory = Callable[[], LlmClient]
 
 
 def create_openrouter_client() -> LlmClient:
-    """Cria um ``OpenRouterClient`` a partir das envs (default da factory).
-
-    Cliente novo por chamada da factory; para reuso seguro entre chamadas
-    consecutivas, mantenha a instância retornada (D1).
-    """
+    """Cria um ``OpenRouterClient`` a partir das envs."""
     return OpenRouterClient()
 
 
-def get_llm_client() -> LlmClient:
-    """Resolve a factory de ``settings.LLM_CLIENT_FACTORY`` e devolve o cliente.
+def create_default_llm_client() -> LlmClient:
+    """Cria o cliente padrão conforme ``settings.LLM_PROVIDER``."""
+    provider = str(getattr(settings, "LLM_PROVIDER", "openrouter") or "").strip().lower()
+    if provider == "openrouter":
+        return create_openrouter_client()
+    if provider == "gemini":
+        return GoogleGenAIClient()
+    raise LlmError(
+        "config",
+        f"LLM_PROVIDER inválido: {provider!r} (valores aceitos: 'openrouter', 'gemini').",
+    )
 
-    O default é o dotted-path do cliente real
-    (``apps.pipeline.llm.create_openrouter_client``); testes injetam fakes
-    (callable) via ``override_settings`` — zero rede na suíte (padrão
-    ``KERBEROS_CLIENT_FACTORY`` do change 02).
-    """
+
+def get_llm_client() -> LlmClient:
+    """Resolve a factory de ``settings.LLM_CLIENT_FACTORY`` e devolve o cliente."""
     configured: Any = settings.LLM_CLIENT_FACTORY
     if isinstance(configured, str):
         factory = cast(ClientFactory, import_string(configured))

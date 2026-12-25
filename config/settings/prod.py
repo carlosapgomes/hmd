@@ -82,6 +82,29 @@ else:
 # com precedência se alguém a setar (dev).
 DATABASES = {"default": database_config(os.environ, conn_max_age=600, conn_health_checks=True)}
 
+# Validação fail-closed do provedor LLM (google-genai-provider, slice 001/R2).
+_VALID_LLM_PROVIDERS = frozenset({"openrouter", "gemini"})
+_llm_provider: str = LLM_PROVIDER  # noqa: F405
+if _llm_provider not in _VALID_LLM_PROVIDERS:
+    raise ImproperlyConfigured(
+        f"LLM_PROVIDER inválido em produção: {_llm_provider!r} "
+        "(valores aceitos: 'openrouter', 'gemini')."
+    )
+
+_VALID_GEMINI_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
+_thinking_level: str = GEMINI_THINKING_LEVEL  # noqa: F405
+if _thinking_level and _thinking_level not in _VALID_GEMINI_THINKING_LEVELS:
+    raise ImproperlyConfigured(
+        f"GEMINI_THINKING_LEVEL inválido em produção: {_thinking_level!r} "
+        "(valores aceitos: 'minimal', 'low', 'medium', 'high')."
+    )
+
+_gemini_timeout: int = GEMINI_STANDARD_TIMEOUT_SECONDS  # noqa: F405
+if _gemini_timeout <= 0:
+    raise ImproperlyConfigured(
+        "GEMINI_STANDARD_TIMEOUT_SECONDS deve ser maior que zero em produção."
+    )
+
 # Processamento do intake (change intake-nir-upload, slice 003, R4): em
 # produção o default é enfileirar no cluster pdf — nunca processar inline sem
 # intenção explícita (falha fechado). Só roda inline se a variável estiver

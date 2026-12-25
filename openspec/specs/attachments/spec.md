@@ -41,7 +41,7 @@ O sistema SHALL permitir ao NIR anexar arquivos (JPEG, PNG ou PDF) no momento da
 - **THEN** cada anexo tem link de abertura do arquivo e visualização colapsável (embed lazy para PDF, imagem lazy para JPEG); anexo de caso de outro criador serve normalmente à equipe `nir`, e usuário sem papel ativo `nir` é negado pelo guard de papel
 ### Requirement: Extração híbrida com auditoria de OCR externo
 
-O sistema SHALL extrair o texto de cada anexo de forma assíncrona após a anonimização do relatório principal: PDFs com camada de texto extraem localmente; fotos, scans e PDFs-imagem usam OCR externo por modelo de visão, com evento de auditoria registrado antes do envio externo. Falha de extração SHALL marcar o anexo como falho com motivo, sem bloquear o andamento do caso.
+O sistema SHALL extrair o texto de cada anexo de forma assíncrona após a anonimização do relatório principal: PDFs com camada de texto extraem localmente; fotos, scans e PDFs-imagem usam OCR externo por modelo de visão do provedor ativo (`openrouter` ou `gemini` via `LLM_PROVIDER`), com evento de auditoria registrado antes do envio externo. Falha de configuração (`VISION_MODEL` ou chave do provedor ativo ausente) SHALL falhar fechado antes do registro do evento de envio externo. Falha de extração SHALL marcar o anexo como falho com motivo, sem bloquear o andamento do caso.
 
 #### Scenario: PDF com camada de texto extrai localmente
 
@@ -53,13 +53,25 @@ O sistema SHALL extrair o texto de cada anexo de forma assíncrona após a anoni
 
 - **GIVEN** um anexo JPEG pendente
 - **WHEN** o processamento roda
-- **THEN** a imagem é transcrita pelo modelo de visão e um evento de auditoria do envio externo fica registrado na trilha do caso antes do envio
+- **THEN** a imagem é transcrita pelo modelo de visão do provedor ativo e um evento de auditoria do envio externo fica registrado na trilha do caso antes do envio
+
+#### Scenario: Foto de laudo usa Gemini quando LLM_PROVIDER=gemini
+
+- **GIVEN** `LLM_PROVIDER=gemini`, `VISION_MODEL` e `GEMINI_API_KEY` configurados, e um anexo JPEG pendente
+- **WHEN** o processamento roda
+- **THEN** a imagem é enviada ao modelo de visão Gemini (bytes + mime type) com o mesmo mapeamento de erros tipados e evento de auditoria registrado antes do envio
+
+#### Scenario: Chave Gemini ausente falha fechado antes da auditoria de envio
+
+- **GIVEN** `LLM_PROVIDER=gemini`, `VISION_MODEL` configurado e `GEMINI_API_KEY` vazia
+- **WHEN** a extração de uma foto é acionada
+- **THEN** o anexo falha com erro de autenticação antes de registrar o evento `CASE_ATTACHMENT_EXTERNAL_OCR_DISPATCHED`
 
 #### Scenario: PDF-imagem usa OCR externo
 
 - **GIVEN** um anexo PDF sem camada de texto (imagem digitalizada)
 - **WHEN** o processamento roda
-- **THEN** as páginas são transcritas pelo modelo de visão e o evento de auditoria é registrado
+- **THEN** as páginas são transcritas pelo modelo de visão do provedor ativo e o evento de auditoria é registrado
 
 #### Scenario: Falha de OCR externo não bloqueia o caso
 
@@ -70,7 +82,7 @@ O sistema SHALL extrair o texto de cada anexo de forma assíncrona após a anoni
 
 ### Requirement: Verificação de paciente anonimizada
 
-O texto extraído do anexo SHALL ser anonimizado antes de qualquer chamada LLM, no mesmo espaço determinístico de tokens do caso; a verificação por LLM SHALL receber apenas tokens (texto anonimizado do anexo e o pseudônimo do paciente do caso) e produzir `match`, `mismatch` ou `unknown` com resumo e evidência, persistidos na row do anexo e em evento. Falha da verificação SHALL marcar o anexo como falho sem efeito sobre o caso.
+O texto extraído do anexo SHALL ser anonimizado antes de qualquer chamada LLM, no mesmo espaço determinístico de tokens do caso; a verificação por LLM SHALL usar o cliente e a resolução de modelo de estágio 1 do provedor ativo (`openrouter` ou `gemini`), receber apenas tokens (texto anonimizado do anexo e o pseudônimo do paciente do caso) e produzir `match`, `mismatch` ou `unknown` com resumo e evidência, persistidos na row do anexo e em evento. Falha da verificação SHALL marcar o anexo como falho sem efeito sobre o caso.
 
 #### Scenario: Verificação retorna resultado persistido
 
@@ -83,6 +95,12 @@ O texto extraído do anexo SHALL ser anonimizado antes de qualquer chamada LLM, 
 - **GIVEN** um anexo com dados reais de paciente no texto extraído
 - **WHEN** a chamada de verificação é montada
 - **THEN** o conteúdo enviado contém exclusivamente tokens — nenhum nome, documento ou data real presente nos mapas do anexo/caso
+
+#### Scenario: Verificação usa o provedor ativo Gemini
+
+- **GIVEN** `LLM_PROVIDER=gemini` e `GEMINI_MODEL` configurado (sem `LLM1_MODEL`)
+- **WHEN** a verificação do anexo roda
+- **THEN** ela usa o cliente Gemini e resolve o modelo do estágio 1 para `GEMINI_MODEL`
 
 #### Scenario: Falha de verificação é registrada
 

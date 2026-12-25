@@ -4,6 +4,38 @@ Formato: versões com resumo por change (Keep a Changelog adaptado ao workflow
 OpenSpec — cada change tem proposal/design/slices/specs arquivados em
 `openspec/changes/archive/`).
 
+## [0.1.37] — 2026-12-25
+
+**Provedor `google-genai` (modo `standard`) para pipeline clínico e OCR de
+anexos** — change `google-genai-provider` (3 slices TDD: `9bc009e`, `55938c6`,
+`49b9570`) + ajuste de desacoplamento do `thinking_level` no OCR (`c53d215`).
+Suíte 3070 → **3155** (+85 testes). **COM 1 migration aditiva**
+(`apps/cases/migrations/0020_case_llm_execution_metadata.py` — passo 5
+`migrate` obrigatório) e **SEM seeds novos** (rollback direto de imagem para
+`v0.1.36`).
+
+- **Cliente `google-genai` e configuração fail-closed (`apps/pipeline/llm.py`,
+  `config/settings/{base,prod}.py`, `docker-compose.prod.yml`)**: seleção por
+  `LLM_PROVIDER=openrouter|gemini` (default `openrouter`), `GEMINI_API_KEY_FILE`
+  (precedência sobre `GEMINI_API_KEY` e fallback `GOOGLE_API_KEY`),
+  `resolve_stage_model` (`LLM1_MODEL`/`LLM2_MODEL` com fallback opcional para
+  `GEMINI_MODEL`), `GEMINI_THINKING_LEVEL` opcional,
+  `GEMINI_STANDARD_TIMEOUT_SECONDS` em ms, structured output via
+  `response_json_schema`, `LlmError` retrocompatível com `transient`/`status_code`
+  (incluindo `httpx2` de `google-genai==3.12.0`), contrato `import-linter` e
+  secret `gemini_api_key` montado apenas em `worker-llm` e `worker-attachments`.
+- **Metadados técnicos e diagnóstico (`apps/cases/models.py`,
+  `apps/pipeline/{llm1_service,llm2_service}.py`,
+  `apps/pipeline/management/commands/llm_check.py`)**: novo campo
+  `Case.llm_execution_metadata` (sem PHI, preservado no `CLEANED` — ADR-0010)
+  e `manage.py llm_check` reportando `provider=<LLM_PROVIDER>`.
+- **Anexos alinhados ao provedor ativo (`apps/attachments/{verification,vision}.py`)**:
+  `verification.py` usa `resolve_stage_model("llm1")`; `vision.py` suporta OCR
+  multimodal Gemini via `Part.from_bytes` com `VISION_MODEL` independente e sem
+  enviar `thinking_config` (desacoplado de `GEMINI_THINKING_LEVEL`), mantendo
+  `ensure_vision_ready()` fail-closed antes de
+  `CASE_ATTACHMENT_EXTERNAL_OCR_DISPATCHED`.
+
 ## [0.1.36] — 2026-12-23
 
 **Evita sobre-captura de `extract_patient_name` em cabeçalhos tabulares de

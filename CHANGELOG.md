@@ -4,6 +4,41 @@ Formato: versões com resumo por change (Keep a Changelog adaptado ao workflow
 OpenSpec — cada change tem proposal/design/slices/specs arquivados em
 `openspec/changes/archive/`).
 
+## [0.1.38] — 2026-12-25
+
+**Modo `flex` resiliente para `google-genai` (retry não-bloqueante, fallback
+automático para `standard` e recovery)** — change `gemini-flex-resilience` (3
+slices TDD: `0a96c1d`, `452aeae`, `20bcea6`). Suíte 3155 → **3221** (+66
+testes). **SEM migrations, SEM seeds** (deploy direto de imagem: `pull` +
+`--profile workers up -d`; rollback direto para `v0.1.37`).
+
+- **Settings, concorrência e lease dedicada (`config/settings/{base,prod}.py`,
+  `apps/cases/locks.py`, `docker-compose.prod.yml`, `.env.example`)**:
+  `GEMINI_SERVICE_TIER`, `GEMINI_FLEX_TIMEOUT_SECONDS` (`420`),
+  `GEMINI_FLEX_SLA_SECONDS` (`900`), `GEMINI_FLEX_FALLBACK_TO_STANDARD`
+  (`true`), `CASE_LOCK_LEASE_SECONDS_LLM` (`600`, mapeado para `worker_llm`),
+  `Q_CLUSTER_LLM_WORKERS`/`TIMEOUT`/`RETRY` (`4`/`1080`/`1200`) e validações
+  fail-closed no boot de produção (`retry > timeout` e lease > timeout Flex).
+- **Cliente `google-genai` Flex e `attachments` (`apps/pipeline/llm.py`,
+  `apps/attachments/{verification,vision}.py`)**: extração de
+  `resolve_llm_provider()`, suporte a `service_tier` (`""`/`"standard"`/`"flex"`)
+  e `with_overrides` em `GoogleGenAIClient`; `verification.py` força sempre
+  `service_tier="standard"` mesmo com `GEMINI_SERVICE_TIER="flex"`.
+- **Retry não-bloqueante, fallback e auditoria (`apps/pipeline/flex_retry.py`,
+  `apps/pipeline/{llm1_service,llm2_service,orchestrator,tasks}.py`,
+  `apps/cases/{events,event_trail}.py`)**: estado em
+  `Case.llm_execution_metadata["flex_retry"]`, backoff `(60, 120, 240, 300)` s
+  via `Schedule.ONCE` deduplicado (`llm-flex-retry:{case_id}`), renovação de
+  lease entre `LLM1`/`LLM2`, reaproveitamento do checkpoint `LLM_SUMMARIZING`,
+  promoção imediata para `standard` ao esgotar SLA (`flex_fallback_used=true`),
+  1 retry curto de `30s` pós-fallback, eventos `CASE_LLM_RETRY_SCHEDULED` e
+  `CASE_LLM_FALLBACK_STANDARD` e retrocompatibilidade total fora de Flex.
+- **Recuperação de casos presos (`apps/pipeline/tasks.py`,
+  `apps/pipeline/management/commands/recover_stale_llm_cases.py`)**: rotina e
+  comando operacional re-enfileirando apenas casos presos em
+  `LLM_EXTRACTING`/`LLM_SUMMARIZING` com `manual_review_required=False`, sem
+  lock ativo e sem `Schedule` pendente.
+
 ## [0.1.37] — 2026-12-25
 
 **Provedor `google-genai` (modo `standard`) para pipeline clínico e OCR de

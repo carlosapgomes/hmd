@@ -6,7 +6,7 @@
 - [x] S2 — `Case.llm_execution_metadata` (migration + preservação no `CLEANED`), integração de `resolve_stage_model` em `llm1_service`/`llm2_service` e `llm_check` ciente do provedor
   Contract: slices/slice-002-pipeline-metadata-llm-check.md
 
-- [ ] S3 — Alinhamento de `apps/attachments/verification.py` e `apps/attachments/vision.py` ao provedor ativo (`openrouter`/`gemini`) com `ensure_vision_ready()` fail-closed
+- [x] S3 — Alinhamento de `apps/attachments/verification.py` e `apps/attachments/vision.py` ao provedor ativo (`openrouter`/`gemini`) com `ensure_vision_ready()` fail-closed
   Contract: slices/slice-003-attachments-gemini-vision.md
 
 ## Workflow follow-up

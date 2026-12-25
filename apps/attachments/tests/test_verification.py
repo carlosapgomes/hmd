@@ -27,7 +27,9 @@ from typing import Any
 import pytest
 from django.core.management import call_command
 from django.test import override_settings
+from google.genai import errors as genai_errors
 
+import apps.pipeline.llm as llm_module
 from apps.accounts.models import User
 from apps.attachments.models import AttachmentStatus, CaseAttachment, ExtractionMethod, PatientMatch
 from apps.attachments.verification import patient_token, verify_attachment
@@ -421,3 +423,99 @@ def test_verify_persist_atomic_rolls_back_on_event_failure(
     assert attachment.processed_at is None
     assert _events_of_type(case, _PROCESSED) == []
     assert _events_of_type(case, _FAILED) == []
+
+
+# ── Slice 003 (google-genai-provider): resolução de modelo e provedor ativo ─
+
+
+@pytest.mark.django_db
+def test_verify_gemini_resolves_gemini_model_without_llm1_model(owner_user: User) -> None:
+    """R1: ``LLM_PROVIDER=gemini`` + ``GEMINI_MODEL`` sem ``LLM1_MODEL`` envia o
+    modelo resolvido e conteúdo exclusivamente com tokens."""
+    case = _make_case(owner=owner_user)
+    attachment = _make_attachment(case, owner=owner_user)
+    fake = ScriptedLlmClient([_response(PatientMatch.MATCH)])
+
+    with override_settings(
+        LLM_CLIENT_FACTORY=lambda: fake,
+        LLM_PROVIDER="gemini",
+        LLM1_MODEL="",
+        GEMINI_MODEL="gemini-2.5-flash",
+    ):
+        verify_attachment(case, attachment)
+
+    model, _messages, _json_schema = fake.calls[0]
+    assert model == "gemini-2.5-flash"
+    serialized = _captured_messages(fake)
+    assert "<PESSOA_2>" in serialized
+    real_values = [
+        str(entry["value"])
+        for entry in list(_CASE_PSEUDONYMS.values()) + list(attachment.pseudonym_map.values())
+    ]
+    for real_value in real_values:
+        assert real_value not in serialized
+
+    attachment.refresh_from_db()
+    assert attachment.status == AttachmentStatus.PROCESSED
+    assert attachment.patient_match == PatientMatch.MATCH
+
+
+@pytest.mark.django_db
+def test_verify_openrouter_does_not_fallback_to_gemini_model(owner_user: User) -> None:
+    """R1: em ``openrouter``, ``LLM1_MODEL=""`` não cai para ``GEMINI_MODEL``."""
+    case = _make_case(owner=owner_user)
+    attachment = _make_attachment(case, owner=owner_user)
+    fake = ScriptedLlmClient([_response(PatientMatch.MATCH)])
+
+    with override_settings(
+        LLM_CLIENT_FACTORY=lambda: fake,
+        LLM_PROVIDER="openrouter",
+        LLM1_MODEL="",
+        GEMINI_MODEL="gemini-2.5-flash",
+    ):
+        verify_attachment(case, attachment)
+
+    assert fake.calls[0][0] == ""
+
+
+@pytest.mark.django_db
+def test_verify_gemini_error_marks_only_attachment_failed(
+    owner_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4: falha na verificação via ``GoogleGenAIClient`` marca apenas o anexo
+    como ``failed`` com ``CASE_ATTACHMENT_FAILED``, sem bloquear o caso."""
+    case = _make_case(owner=owner_user)
+    attachment = _make_attachment(case, owner=owner_user)
+
+    class _FailingGenAI:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.models = type(
+                "_Models",
+                (),
+                {
+                    "generate_content": staticmethod(
+                        lambda **_kw: (_ for _ in ()).throw(
+                            genai_errors.APIError(503, {"error": {"message": "unavailable"}})
+                        )
+                    )
+                },
+            )()
+
+    monkeypatch.setattr(llm_module.genai, "Client", _FailingGenAI)
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        GEMINI_MODEL="gemini-2.5-flash",
+        LLM1_MODEL="",
+        GEMINI_API_KEY="gem-key",
+    ):
+        verify_attachment(case, attachment)
+
+    attachment.refresh_from_db()
+    case.refresh_from_db()
+    assert attachment.status == AttachmentStatus.FAILED
+    assert "503" in attachment.failed_reason
+    assert len(_events_of_type(case, _FAILED)) == 1
+    assert _events_of_type(case, _PROCESSED) == []
+    assert case.status == CaseStatus.NEW

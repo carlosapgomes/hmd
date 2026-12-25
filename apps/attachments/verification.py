@@ -28,7 +28,6 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -38,7 +37,7 @@ from apps.cases.models import ActorType, Case, CaseEvent
 from apps.llm.models import ActivePromptNotFoundError, PromptTemplate
 from apps.llm.prompts_seed import ATTACHMENT_VERIFICATION
 from apps.pipeline.json_parser import LlmJsonParseError, decode_llm_json_object
-from apps.pipeline.llm import LlmError, get_llm_client
+from apps.pipeline.llm import LlmError, get_llm_client, resolve_stage_model
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +126,7 @@ def verify_attachment(case: Case, attachment: CaseAttachment) -> None:
     persist_failure / persist_outcome). O worker
     (``apps.attachments.tasks``) chama as MESMAS peças públicas com gates
     de encerramento entre request e persist (D8) — sem duplicar o pipeline.
-    LLM de texto (``settings.LLM1_MODEL``) vê apenas o texto anonimizado do
+    LLM de texto (``resolve_stage_model("llm1")``) vê apenas o texto anonimizado do
     anexo + o token do paciente; o resultado é persistido na row + evento
     ``CASE_ATTACHMENT_PROCESSED`` (processed). Falha tipada (LLM/parse/schema)
     → ``failed`` + ``failed_reason`` + ``CASE_ATTACHMENT_FAILED``. Sem
@@ -183,7 +182,7 @@ def _request_and_decode(attachment: CaseAttachment, token: str | None) -> Verifi
     messages: list[dict[str, str]] = [{"role": "user", "content": user_content}]
     client = get_llm_client()
     raw_response = client.complete(
-        settings.LLM1_MODEL,
+        resolve_stage_model("llm1"),
         messages,
         json_schema=ATTACHMENT_VERIFICATION_JSON_SCHEMA,
     )

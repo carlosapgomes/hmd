@@ -27,9 +27,11 @@ from apps.attachments.extraction import (
     AttachmentPageLimitExceededError,
     extract_attachment_text,
 )
-from apps.attachments.models import CaseAttachment, ExtractionMethod
+from apps.attachments.models import AttachmentStatus, CaseAttachment, ExtractionMethod
+from apps.attachments.tasks import process_case_attachments
 from apps.attachments.vision import transcribe_image
-from apps.cases.models import Case
+from apps.cases.events import CaseEventType
+from apps.cases.models import Case, CaseEvent, CaseStatus
 from apps.pipeline.llm import LlmError
 
 # Conteúdo fake de imagens (nenhum parser lê o payload — só os bytes viajam).
@@ -392,3 +394,122 @@ def test_slice_settings_defined() -> None:
     attachments_cluster: Any = alt_clusters["attachments"]
     for key in ("workers", "timeout", "retry"):
         assert key in attachments_cluster
+
+
+# ── Slice 003 (google-genai-provider): fail-closed Gemini antes do dispatch ─
+
+
+@pytest.mark.django_db
+def test_extract_gemini_missing_api_key_fails_before_dispatch(
+    owner_user: User,
+    case_factory: Callable[[User], Case],
+    attachment_record_factory: Callable[..., CaseAttachment],
+) -> None:
+    """R2: ``LLM_PROVIDER=gemini`` com ``GEMINI_API_KEY=""`` levanta
+    ``LlmError("auth")`` antes de acionar ``on_external_dispatch``."""
+    case = case_factory(owner_user)
+    attachment = attachment_record_factory(
+        case,
+        content=_JPEG_BYTES,
+        content_type="image/jpeg",
+        user=owner_user,
+        name="foto-gemini.jpg",
+    )
+    dispatched: list[str] = []
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        VISION_MODEL="gemini-2.5-flash",
+        GEMINI_API_KEY="",
+        OPENROUTER_API_KEY="or-key-nao-usada",
+    ):
+        with pytest.raises(LlmError) as excinfo:
+            extract_attachment_text(
+                attachment,
+                on_external_dispatch=lambda: dispatched.append("dispatch"),
+            )
+
+    assert excinfo.value.kind == "auth"
+    assert dispatched == []
+
+
+@pytest.mark.django_db
+def test_task_gemini_missing_api_key_records_zero_dispatched_events(
+    owner_user: User,
+    case_factory: Callable[[User], Case],
+    attachment_record_factory: Callable[..., CaseAttachment],
+) -> None:
+    """R2/R4: ``GEMINI_API_KEY=""`` em ``LLM_PROVIDER=gemini`` marca anexo como
+    ``failed`` e grava 0 eventos ``CASE_ATTACHMENT_EXTERNAL_OCR_DISPATCHED``."""
+    case = case_factory(owner_user)
+    attachment = attachment_record_factory(
+        case,
+        content=_JPEG_BYTES,
+        content_type="image/jpeg",
+        user=owner_user,
+        name="foto-gemini-sem-chave.jpg",
+    )
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        VISION_MODEL="gemini-2.5-flash",
+        GEMINI_API_KEY="",
+        OPENROUTER_API_KEY="or-key-nao-usada",
+    ):
+        process_case_attachments(case.case_id)
+
+    attachment.refresh_from_db()
+    case.refresh_from_db()
+    assert attachment.status == AttachmentStatus.FAILED
+    assert "GEMINI_API_KEY" in attachment.failed_reason
+    assert (
+        CaseEvent.objects.filter(
+            case=case,
+            event_type=CaseEventType.CASE_ATTACHMENT_EXTERNAL_OCR_DISPATCHED,
+        ).count()
+        == 0
+    )
+    assert (
+        CaseEvent.objects.filter(
+            case=case,
+            event_type=CaseEventType.CASE_ATTACHMENT_FAILED,
+        ).count()
+        == 1
+    )
+    assert case.status == CaseStatus.NEW
+
+
+@pytest.mark.django_db
+def test_task_gemini_missing_vision_model_records_zero_dispatched_events(
+    owner_user: User,
+    case_factory: Callable[[User], Case],
+    attachment_record_factory: Callable[..., CaseAttachment],
+) -> None:
+    """R2: ``VISION_MODEL=""`` em ``LLM_PROVIDER=gemini`` levanta ``config`` e
+    grava 0 eventos ``CASE_ATTACHMENT_EXTERNAL_OCR_DISPATCHED``."""
+    case = case_factory(owner_user)
+    attachment = attachment_record_factory(
+        case,
+        content=_JPEG_BYTES,
+        content_type="image/jpeg",
+        user=owner_user,
+        name="foto-gemini-sem-modelo.jpg",
+    )
+
+    with override_settings(
+        LLM_PROVIDER="gemini",
+        VISION_MODEL="",
+        GEMINI_API_KEY="gem-key",
+    ):
+        process_case_attachments(case.case_id)
+
+    attachment.refresh_from_db()
+    assert attachment.status == AttachmentStatus.FAILED
+    assert "VISION_MODEL" in attachment.failed_reason
+    assert (
+        CaseEvent.objects.filter(
+            case=case,
+            event_type=CaseEventType.CASE_ATTACHMENT_EXTERNAL_OCR_DISPATCHED,
+        ).count()
+        == 0
+    )

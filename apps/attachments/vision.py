@@ -170,14 +170,6 @@ def _transcribe_image_gemini(image_bytes: bytes, content_type: str) -> str:
         client_kwargs["http_options"] = {"timeout": timeout_seconds * 1000}
     sdk = genai.Client(**client_kwargs)
 
-    thinking_level = str(getattr(settings, "GEMINI_THINKING_LEVEL", "") or "").strip().lower()
-    config_kwargs: dict[str, Any] = {}
-    if thinking_level:
-        config_kwargs["thinking_config"] = genai_types.ThinkingConfig(
-            thinking_level=genai_types.ThinkingLevel(thinking_level.upper())
-        )
-    config = genai_types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
-
     contents = [
         genai_types.Part.from_bytes(data=image_bytes, mime_type=content_type),
         _TRANSCRIPTION_INSTRUCTION,
@@ -186,7 +178,7 @@ def _transcribe_image_gemini(image_bytes: bytes, content_type: str) -> str:
         response: Any = sdk.models.generate_content(
             model=settings.VISION_MODEL,
             contents=cast(Any, contents),
-            config=config,
+            config=None,
         )
     except (
         genai_errors.APIError,

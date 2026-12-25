@@ -7,7 +7,8 @@ Cobre o despacho por ``LLM_PROVIDER`` (``openrouter`` vs. ``gemini``) sem rede:
   -> ``config``);
 - ``transcribe_image`` em ``gemini``: ``types.Part.from_bytes(data=..., mime_type=...)``,
   ``_TRANSCRIPTION_INSTRUCTION``, timeout em ms (``GEMINI_STANDARD_TIMEOUT_SECONDS``),
-  ``thinking_config`` condicional (``GEMINI_THINKING_LEVEL``), resposta vazia ->
+  ausência de ``thinking_config`` (desacoplado de ``GEMINI_THINKING_LEVEL``),
+  resposta vazia ->
   ``invalid_response``, e mapeamento de erros via helper compartilhado de
   ``apps.pipeline.llm`` (``APIError`` 401/403/429/503/400 e timeout/transporte);
 - ``transcribe_image`` em ``openrouter``: fluxo ``openai.OpenAI`` preservado;
@@ -195,28 +196,25 @@ class TestTranscribeImageGemini:
         assert call["contents"] == [expected_part, vision_module._TRANSCRIPTION_INSTRUCTION]
         assert call["config"] is None
 
-    def test_gemini_sets_thinking_config_only_when_configured(
+    def test_gemini_does_not_send_thinking_config_even_when_configured(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(vision_module.genai, "Client", FakeGenAIVisionClient)
-        FakeGenAIVisionClient.script = [SimpleNamespace(text="Laudo com thinking")]
+        FakeGenAIVisionClient.script = [SimpleNamespace(text="Laudo sem thinking")]
 
         with override_settings(
             LLM_PROVIDER="gemini",
-            VISION_MODEL="gemini-2.5-flash",
+            VISION_MODEL="gemini-3.5-flash-lite",
             GEMINI_API_KEY="gem-key",
             GEMINI_STANDARD_TIMEOUT_SECONDS=60,
             GEMINI_THINKING_LEVEL="low",
         ):
             result = transcribe_image(b"png-bytes", "image/png")
 
-        assert result == "Laudo com thinking"
-        config = FakeGenAIVisionClient.instances[0].calls[0]["config"]
-        assert config is not None
-        assert config.thinking_config == genai_types.ThinkingConfig(
-            thinking_level=genai_types.ThinkingLevel.LOW
-        )
-        assert config.service_tier is None
+        assert result == "Laudo sem thinking"
+        call = FakeGenAIVisionClient.instances[0].calls[0]
+        assert call["model"] == "gemini-3.5-flash-lite"
+        assert call["config"] is None
 
     @pytest.mark.parametrize("empty_text", [None, "", "  \n\t "])
     def test_gemini_empty_response_raises_invalid_response(
